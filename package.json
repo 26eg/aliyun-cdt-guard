@@ -1,0 +1,73 @@
+{
+  "name": "aliyun-cdt-guard",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "types": "wrangler types --env-file .dev.vars.example --strict-vars false",
+    "check": "npm run types && tsc --noEmit",
+    "test": "node --disable-warning=ExperimentalWarning --experimental-transform-types --test tests/*.test.ts",
+    "dev": "wrangler dev --test-scheduled",
+    "start:node": "node --disable-warning=ExperimentalWarning --experimental-transform-types src/node-server.ts",
+    "db:local": "wrangler d1 migrations apply DB --local",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "build:check": "wrangler deploy --dry-run --outdir dist"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.166.0"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ADMIN_PASSWORD": {
+        "description": "Web console admin password. Leave blank to disable Web UI (returns 404)."
+      },
+      "ADMIN_PATH": {
+        "description": "Secret Web entry path (e.g. /my-secret-path) or 'auto' to generate a random UUID path."
+      },
+      "ENCRYPTION_KEY": {
+        "description": "Optional master key for encrypting stored secrets in D1. Defaults to deriving from ADMIN_PASSWORD."
+      },
+      "ALIYUN_SITE": {
+        "description": "Alibaba Cloud account site: 'intl' (international) or 'cn' (mainland China)."
+      },
+      "ALIYUN_KEY_ID": {
+        "description": "Alibaba Cloud RAM AccessKey ID."
+      },
+      "ALIYUN_KEY_SECRET": {
+        "description": "RAM AccessKey secret. Start with read-only permissions."
+      },
+      "ECS_REGION": {
+        "description": "ECS resource region, for example ap-northeast-1 or cn-hongkong."
+      },
+      "ECS_INSTANCE_ID": {
+        "description": "One ECS instance ID, beginning with i-."
+      },
+      "TELEGRAM_BOT_TOKEN": {
+        "description": "Optional Telegram Bot API token."
+      },
+      "TELEGRAM_CHAT_ID": {
+        "description": "Optional Telegram chat/user ID to receive alerts."
+      },
+      "DINGTALK_WEBHOOK": {
+        "description": "Optional DingTalk custom robot webhook URL."
+      },
+      "DINGTALK_WEBHOOK_SECRET": {
+        "description": "Optional signing secret for the DingTalk custom webhook."
+      },
+      "DINGTALK_CLIENT_ID": {
+        "description": "Optional DingTalk enterprise app Client ID."
+      },
+      "DINGTALK_CLIENT_SECRET": {
+        "description": "Optional DingTalk enterprise app Client Secret."
+      },
+      "DINGTALK_CONVERSATION_ID": {
+        "description": "Optional target DingTalk group openConversationId."
+      }
+    }
+  }
+}

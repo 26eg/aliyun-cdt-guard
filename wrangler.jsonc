@@ -1,0 +1,29 @@
+{
+  "name": "aliyun-cdt-guard",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-23",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "triggers": { "crons": ["* * * * *"] },
+  "d1_databases": [{
+    "binding": "DB",
+    "database_name": "aliyun-cdt-guard",
+    "database_id": "00000000-0000-0000-0000-000000000000"
+  }],
+  "vars": {
+    "POLL_INTERVAL_MINUTES": "5",
+    "MODE": "simulate",
+    "ALIYUN_SITE": "intl",
+    "QUOTA_GB": "200",
+    "WARN_GB": "160",
+    "STOP_GB": "180",
+    "MAINLAND_QUOTA_GB": "20",
+    "MAINLAND_WARN_GB": "16",
+    "MAINLAND_STOP_GB": "18",
+    "RATE_WARN_MBPS": "18",
+    "STOP_POLICY": "stop_keep_charging",
+    "ADMIN_PATH": "auto",
+    "DAILY_REPORT_HOUR_UTC8": "9"
+  }
+}

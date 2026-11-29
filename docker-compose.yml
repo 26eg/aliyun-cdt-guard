@@ -1,0 +1,11 @@
+services:
+  aliyun-cdt-guard:
+    build: .
+    container_name: aliyun-cdt-guard
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./data:/data
+    env_file:
+      - .env
