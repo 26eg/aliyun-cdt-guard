@@ -11,6 +11,7 @@ import { regionNameZh } from "../src/regions.ts";
 import { Store } from "../src/store.ts";
 import { ensureSchema } from "../src/schema.ts";
 import { handleTelegramUpdate } from "../src/telegram-bot.ts";
+import { renderDashboardHtml } from "../src/ui.ts";
 
 const migrationsDir = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
 
@@ -461,4 +462,13 @@ test("ensureSchema bootstraps blank DB and upgrades v1.0 schema idempotently", a
   } finally {
     v1Db.close();
   }
+});
+
+test("renderDashboardHtml produces valid browser JavaScript without broken regex escapes", () => {
+  const html = renderDashboardHtml("/test-entry");
+  const match = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(match && match[1]);
+  assert.doesNotThrow(() => new Function(match[1]));
+  assert.ok(match[1].includes(".replace(/^\\/+/, \"\")"));
+  assert.ok(!match[1].includes("/^/+/"));
 });

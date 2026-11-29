@@ -397,7 +397,7 @@ export function renderDashboardHtml(basePath: string): string {
       $("set-report-hour").value = ov.settings.daily_report_hour_utc8;
       $("set-retention-days").value = ov.settings.log_retention_days || 30;
       $("set-tg-cmd").checked = Boolean(ov.settings.tg_commands_enabled);
-      $("set-admin-path").value = (ov.settings.admin_path || "").replace(/^\/+/, "");
+      $("set-admin-path").value = (ov.settings.admin_path || "").replace(/^\\/+/, "");
       $("set-admin-path").disabled = ov.settings.admin_path_locked;
       $("btn-gen-uuid").disabled = ov.settings.admin_path_locked;
       $("set-path-note").textContent = ov.settings.admin_path_locked
@@ -568,9 +568,9 @@ export function renderDashboardHtml(basePath: string): string {
 
     function fmtAxisVal(val) {
       if (val === 0) return "0G";
-      if (val < 1) return val.toFixed(3).replace(/0+$/, "").replace(/\.$/, "") + "G";
-      if (val < 10) return val.toFixed(2).replace(/0+$/, "").replace(/\.$/, "") + "G";
-      return val.toFixed(1).replace(/\.0$/, "") + "G";
+      if (val < 1) return Number(val.toFixed(3)) + "G";
+      if (val < 10) return Number(val.toFixed(2)) + "G";
+      return Number(val.toFixed(1)) + "G";
     }
 
     function fmtTickTime(ts, crossDay, range) {
