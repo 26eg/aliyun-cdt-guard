@@ -53,10 +53,10 @@
 > - **方式 A（推荐，Cloudflare Dashboard 自动构建）**：登录 Cloudflare Dashboard → **Workers & Pages** → **Create** → **Import a repository**，授权连接你的 GitHub 私有仓库并直接部署（同样先创建 D1 并填入或绑定 `DB`）。
 > - **方式 B（本地 CLI 部署）**：按下方「手动 CLI 部署」步骤在本地执行 `npm run deploy`。
 
-部署向导会自动创建 D1 数据库、绑定环境变量并发布 Worker。一键部署仅需配置以下 **3 项**（其余阿里云 AK、实例与推送渠道均在登录后于 Web 控制台可视化配置）：
-- `ADMIN_PASSWORD`：**必填**，Web 控制台管理密码（留空则关闭 Web 控制台，所有路径返回 404）。
-- `ADMIN_PATH`：**可选**，自定义隐藏访问路径，无需输入开头 `/`（如 `my-guard`）；**默认留空**将在首次运行时自动生成随机 `/<UUID>` 安全入口。
-- `ENCRYPTION_KEY`：**可选**，用于加密 D1 中密钥的主密钥；留空则自动基于 `ADMIN_PASSWORD` 派生。
+部署向导会自动创建 D1 数据库、绑定环境变量并发布 Worker。一键部署只需填写 **1~2 项**（其余阿里云 AK、实例与推送渠道均在登录后于 Web 控制台可视化配置）：
+- `ADMIN_PASSWORD`：**必填**，Web 控制台管理密码。
+- `ADMIN_PATH`：**可选（默认已填 `auto`）**，保持 `auto` 直接点部署即可在首次运行时自动生成随机 `/<UUID>` 安全入口；也可直接改为自定义路径（无需输入开头 `/`，如 `my-guard`）。
+- *(高级可选)* 如需与登录密码分离数据库加密密钥，部署后可在 Worker **Settings → Variables and Secrets** 追加 `ENCRYPTION_KEY`（未设置时自动基于 `ADMIN_PASSWORD` 派生）。
 
 ### 2. 手动 CLI 部署（私有仓库或本地）
 ```bash
@@ -69,7 +69,7 @@ npm run deploy
 ```
 
 ### 3. 获取安全入口并登录
-- 若 `ADMIN_PATH` 留空，首次触发 Cron（1 分钟内）或通过 `wrangler tail` 查看日志即可看到自动生成的 `/<UUID>` 路径（即 `https://<你的域名>/<UUID>`）；若在环境变量提前配过通知渠道，系统也会推送该入口路径。
+- 若保持 `ADMIN_PATH=auto`，首次触发 Cron（1 分钟内）或通过 `wrangler tail` 查看日志即可看到自动生成的 `/<UUID>` 路径（即 `https://<你的域名>/<UUID>`）；若在环境变量提前配过通知渠道，系统也会推送该入口路径。
 - 强烈建议在 Cloudflare Workers 绑定自定义域名并开启免费的 **Cloudflare Zero Trust Access** 保护。
 
 ### 4. 从 Cloudflare 完全卸载

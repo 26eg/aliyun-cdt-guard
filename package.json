@@ -27,7 +27,7 @@
         "description": "Web 控制台管理密码（必填；留空则关闭 Web 控制台，所有路径返回 404）。"
       },
       "ADMIN_PATH": {
-        "description": "可选：自定义隐藏访问路径，无需输入开头“/”（如 my-guard）；留空则自动生成随机 UUID 路径。"
+        "description": "可选：保持默认 auto 将自动生成随机 UUID 路径；也可直接改为自定义路径，无需输入开头“/”（如 my-guard）。"
       },
       "ENCRYPTION_KEY": {
         "description": "可选：用于加密 D1 中密钥的主密钥；留空则默认基于 ADMIN_PASSWORD 自动派生。"

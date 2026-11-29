@@ -1,3 +1,5 @@
 ADMIN_PASSWORD=
-ADMIN_PATH=
-ENCRYPTION_KEY=
+# 可选：自定义隐藏入口路径（无需开头 /，留空默认自动生成随机 UUID）
+# ADMIN_PATH=
+# 可选：数据库加密主密钥（留空默认基于 ADMIN_PASSWORD 自动派生）
+# ENCRYPTION_KEY=
