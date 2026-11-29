@@ -50,6 +50,7 @@
         "ecs:StopInstance",
         "ecs:StartInstance",
         "ecs:RebootInstance",
+        "cms:QueryMetricList",
         "cms:DescribeMetricList",
         "cms:DescribeSystemEventAttribute",
         "bss:DescribeAcccount",
@@ -66,7 +67,7 @@
 | **核心监控** | `cdt:ListCdtInternetTraffic`、`ecs:DescribeInstances` | **必选** | CDT 流量、实例状态与 IPv4/IPv6 获取 | 提示缺失核心权限 |
 | **全地域发现** | `ecs:DescribeRegions` | 可选 | 同步官方全量地域与中文名 | 回退使用内置 30+ 地域词典 |
 | **开关机控制** | `ecs:StopInstance`、`ecs:StartInstance`、`ecs:RebootInstance` | 可选 | 超阈值停机、跨月自启、定时开关机、抢占保活、手动控机 | 自动降级锁定 `readonly` |
-| **云监控增强** | `cms:DescribeMetricList`、`cms:DescribeSystemEventAttribute` | 可选 | 实时公网出向速率突增告警、抢占回收预警 | 自动关闭云监控采集 |
+| **云监控增强** | `cms:QueryMetricList`、`cms:DescribeMetricList`、`cms:DescribeSystemEventAttribute` | 可选 | 实时公网出向速率突增告警、抢占回收预警 | 自动关闭云监控采集 |
 | **费用与余额** | `bss:DescribeAcccount`（阿里云官方拼写为三个 `c`）、`bss:DescribeBillList` | 可选 | 总览展示账户余额/本月税前费用、每日日报账单 | 自动关闭费用采集 |
 
 ---

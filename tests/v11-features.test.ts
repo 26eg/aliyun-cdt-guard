@@ -501,9 +501,27 @@ test("billing() automatically falls back on AuthSiteFail and probeAccountPermiss
     const client = new AliyunClient("LTAI5tSiteTest", "secret", "cn");
     const probe = await probeAccountPermissions(client, ["cn-hongkong"]);
     assert.equal(probe.capabilities.bss, true);
+    assert.equal(probe.capabilities.cms, true);
     assert.equal(probe.detectedSite, "intl");
     assert.equal(client.site, "intl");
     assert.ok(probe.warnings.some((w) => w.includes("自动修正站点配置")));
+
+    // If DescribeSystemEventAttribute passes but DescribeMetricList returns 403 (missing cms:QueryMetricList), cms must be false
+    const clientNoMetric = new AliyunClient("LTAI5tNoMetric", "secret", "cn");
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const p = new URLSearchParams(String(init?.body ?? ""));
+      if (p.get("Action") === "DescribeMetricList") {
+        return new Response(JSON.stringify({ Code: "403", Message: "Forbidden" }), { status: 403 });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+    try {
+      const probeNoMetric = await probeAccountPermissions(clientNoMetric, ["cn-hongkong"]);
+      assert.equal(probeNoMetric.capabilities.cms, false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   } finally {
     globalThis.fetch = originalFetch;
   }

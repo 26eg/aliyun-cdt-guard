@@ -107,7 +107,10 @@ export interface PermissionProbeResult {
 }
 
 export function isPermissionDeniedError(err: unknown): boolean {
-  return err instanceof ApiError && /NoPermission|Unauthorized|Forbidden/i.test(err.code);
+  return (
+    err instanceof ApiError &&
+    (/NoPermission|Unauthorized|Forbidden/i.test(err.code) || err.code === "403" || err.code === "HTTP_403")
+  );
 }
 
 export class AliyunClient {
@@ -167,7 +170,7 @@ export class AliyunClient {
         throw new ApiError(
           action,
           /^[A-Za-z0-9._-]{1,80}$/.test(code) ? code : "api_error",
-          /Throttl|ServiceUnavailable/i.test(code),
+          /Throttl|ServiceUnavailable|FlowControl|InternalError|RequestTimeout/i.test(code),
         );
       }
       return payload;
@@ -183,6 +186,7 @@ export class AliyunClient {
               error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError"),
             );
       if (!retry || !failure.retryable) throw failure;
+      await new Promise((resolve) => setTimeout(resolve, 250));
       return this.call(host, version, action, params, false);
     }
   }
@@ -443,7 +447,11 @@ export async function probeAccountPermissions(
     capabilities.cdt = true;
     for (const r of traffic.regions) scanRegions.add(r.region);
   } catch (err) {
-    warnings.push(`CDT 流量查询无权限或失败 (${err instanceof Error ? err.message : "unknown"})`);
+    if (isPermissionDeniedError(err)) {
+      warnings.push(`CDT 流量查询无权限 (${err instanceof Error ? err.message : "unknown"})`);
+    } else {
+      warnings.push(`CDT 流量查询临时超时或网络抖动，可重新点击「检测权限」重试 (${err instanceof Error ? err.message : "unknown"})`);
+    }
   }
 
   try {
@@ -484,13 +492,21 @@ export async function probeAccountPermissions(
     warnings.push("当前扫描地域暂无 ECS 实例，跳过开关机 DryRun 预检");
   }
 
-  const cmsRegion = discoveredInstances[0]?.region ?? probeRegionList[0] ?? "ap-northeast-1";
+  const cmsInst = discoveredInstances[0];
+  const cmsRegion = cmsInst?.region ?? probeRegionList[0] ?? "ap-northeast-1";
   try {
-    await client.interruptions(cmsRegion, discoveredInstances[0]?.instanceId ?? "i-probe000000", Date.now());
+    await client.interruptions(cmsRegion, cmsInst?.instanceId ?? "i-probe000000", Date.now());
+    await client.outboundRate(
+      cmsRegion,
+      cmsInst?.instanceId ?? "i-probe000000",
+      cmsInst?.publicIp ?? null,
+      Date.now(),
+      cmsInst?.eipAllocationId ?? null,
+    );
     capabilities.cms = true;
   } catch (err) {
     capabilities.cms = false;
-    warnings.push(`云监控(CloudMonitor)无权限或不可用，已自动关闭速率与抢占采集 (${err instanceof Error ? err.message : "unknown"})`);
+    warnings.push(`云监控(CloudMonitor)无权限或不可用（需 cms:QueryMetricList 权限），已自动关闭速率与抢占采集 (${err instanceof Error ? err.message : "unknown"})`);
   }
 
   try {
