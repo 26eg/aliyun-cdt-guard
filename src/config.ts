@@ -42,11 +42,9 @@ export function getMasterSecret(env: RuntimeEnv): string {
 }
 
 export function normalizeAdminPath(raw: string): string {
-  let trimmed = raw.trim();
-  if (!trimmed || trimmed === "/") return "/";
-  if (!trimmed.startsWith("/")) trimmed = "/" + trimmed;
-  trimmed = trimmed.replace(/\/+$/, "");
-  if (!trimmed) return "/";
+  const cleaned = raw.trim().replace(/^\/+|\/+$/g, "");
+  if (!cleaned) return "/";
+  const trimmed = "/" + cleaned;
   if (trimmed.includes("..") || /[\s?#\\]/.test(trimmed) || trimmed.startsWith("/api")) {
     throw new Error("invalid_admin_path");
   }
@@ -60,7 +58,7 @@ export interface ResolvedAdminPath {
 }
 
 export async function resolveAdminPath(env: RuntimeEnv, store: Store): Promise<ResolvedAdminPath> {
-  const rawEnv = env.ADMIN_PATH?.trim();
+  const rawEnv = env.ADMIN_PATH?.trim().replace(/^\/+|\/+$/g, "") ?? "";
   if (rawEnv && rawEnv.toLowerCase() !== "auto") {
     return {
       path: normalizeAdminPath(rawEnv),

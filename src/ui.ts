@@ -233,7 +233,7 @@ export function renderDashboardHtml(basePath: string): string {
             <label class="inline" style="margin-top:10px;">
               <input id="set-tg-cmd" type="checkbox" /> 启用 Telegram 双向指令（/status /run /stop /start）
             </label>
-            <label>安全入口路径（如 /my-secret-path）</label>
+            <label>安全入口路径（无需输入开头“/”，如 my-guard；留空保存将生成随机 UUID）</label>
             <div class="row">
               <input id="set-admin-path" type="text" style="flex:1;" />
               <button type="button" id="btn-gen-uuid" class="secondary">随机生成 UUID</button>
@@ -397,7 +397,7 @@ export function renderDashboardHtml(basePath: string): string {
       $("set-report-hour").value = ov.settings.daily_report_hour_utc8;
       $("set-retention-days").value = ov.settings.log_retention_days || 30;
       $("set-tg-cmd").checked = Boolean(ov.settings.tg_commands_enabled);
-      $("set-admin-path").value = ov.settings.admin_path;
+      $("set-admin-path").value = (ov.settings.admin_path || "").replace(/^\/+/, "");
       $("set-admin-path").disabled = ov.settings.admin_path_locked;
       $("btn-gen-uuid").disabled = ov.settings.admin_path_locked;
       $("set-path-note").textContent = ov.settings.admin_path_locked
@@ -1416,7 +1416,7 @@ export function renderDashboardHtml(basePath: string): string {
       } catch (e) { toast("巡检失败: " + e.message); }
     };
     $("btn-gen-uuid").onclick = () => {
-      $("set-admin-path").value = "/" + crypto.randomUUID();
+      $("set-admin-path").value = crypto.randomUUID();
     };
     $("settings-form").onsubmit = async (e) => {
       e.preventDefault();

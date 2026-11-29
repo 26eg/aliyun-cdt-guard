@@ -46,18 +46,22 @@ test("resolveAdminPath auto-generates UUID and honors explicit env override", as
   const db = makeDb();
   try {
     const store = new Store(db);
-    const first = await resolveAdminPath({ ADMIN_PATH: "auto" }, store);
+    const first = await resolveAdminPath({ ADMIN_PATH: "" }, store);
     assert.match(first.path, /^\/[0-9a-f-]{36}$/);
     assert.equal(first.newlyGenerated, true);
     assert.equal(first.lockedByEnv, false);
 
-    const second = await resolveAdminPath({ ADMIN_PATH: "auto" }, store);
+    const second = await resolveAdminPath({}, store);
     assert.equal(second.path, first.path);
     assert.equal(second.newlyGenerated, false);
 
-    const locked = await resolveAdminPath({ ADMIN_PATH: "secret-panel/" }, store);
-    assert.equal(locked.path, "/secret-panel");
-    assert.equal(locked.lockedByEnv, true);
+    const noSlash = await resolveAdminPath({ ADMIN_PATH: "my-guard" }, store);
+    assert.equal(noSlash.path, "/my-guard");
+    assert.equal(noSlash.lockedByEnv, true);
+
+    const multiSlash = await resolveAdminPath({ ADMIN_PATH: "///secret-panel///" }, store);
+    assert.equal(multiSlash.path, "/secret-panel");
+    assert.equal(multiSlash.lockedByEnv, true);
 
     assert.throws(() => normalizeAdminPath("/api/hack"));
     assert.throws(() => normalizeAdminPath("/../etc"));

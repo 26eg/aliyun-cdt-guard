@@ -318,8 +318,9 @@ export async function handleHttpRequest(
         if (body.regenerate_admin_path === true) {
           nextPath = `/${crypto.randomUUID()}`;
           await store.setSetting("admin_path", nextPath);
-        } else if (typeof body.admin_path === "string" && body.admin_path.trim()) {
-          nextPath = normalizeAdminPath(body.admin_path);
+        } else if (typeof body.admin_path === "string") {
+          const cleaned = body.admin_path.trim().replace(/^\/+|\/+$/g, "");
+          nextPath = cleaned ? normalizeAdminPath(cleaned) : `/${crypto.randomUUID()}`;
           await store.setSetting("admin_path", nextPath);
         }
       }
