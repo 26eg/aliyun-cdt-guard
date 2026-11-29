@@ -86,6 +86,9 @@ export function renderDashboardHtml(basePath: string): string {
     footer.site-footer a:hover { text-decoration: underline; }
     .region-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
     .region-tag { font-size: 12px; background: var(--card2); border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; }
+    .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin .75s linear infinite; vertical-align: -2px; margin-right: 6px; }
+    .loading-stage { display: flex; align-items: center; gap: 12px; padding: 14px; background: var(--card2); border: 1px solid var(--border); border-radius: 10px; font-size: 13px; margin: 10px 0; }
+    @keyframes spin { to { transform: rotate(360deg); } }
   </style>
 </head>
 <body>
@@ -1048,23 +1051,40 @@ export function renderDashboardHtml(basePath: string): string {
       \`);
     }
 
+    function showLoadingModal(title, desc) {
+      openModal(\`
+        <h3>\${esc(title)}</h3>
+        <div class="loading-stage">
+          <span class="spinner" style="width:20px;height:20px;color:var(--accent2);margin-right:0;flex-shrink:0;"></span>
+          <span>\${esc(desc)}</span>
+        </div>
+      \`);
+    }
+
     async function probeAcc(id) {
+      showLoadingModal("正在检测账号权限", "正在零副作用并发检测 CDT 流量、官方地域、ECS 实例、开关机 (DryRun)、云监控与费用中心权限，请稍候...");
       try {
-        toast("正在零副作用探测账号权限...");
         const res = await api("/accounts/" + encodeURIComponent(id) + "/probe", { method: "POST" });
         await loadAll();
         showProbeSummary("权限探测与功能联动结果", res);
-      } catch (e) { toast("探测失败: " + e.message); }
+      } catch (e) {
+        closeModal();
+        toast("探测失败: " + e.message);
+      }
     }
 
     async function scanAcc(id) {
+      showLoadingModal("正在扫描官方地域实例", "正在查询该账号在全量官方地域下的 ECS 实例，请稍候...");
       try {
-        toast("正在扫描官方地域实例...");
         const res = await api("/accounts/" + encodeURIComponent(id) + "/discover", { method: "POST", body: JSON.stringify({}) });
+        closeModal();
         const warnPart = res.errors?.length ? "（部分地域跳过: " + res.errors.length + " 个）" : "";
         toast("扫描完成，发现 " + (res.discovered?.length || 0) + " 台实例" + warnPart);
         await loadAll();
-      } catch (e) { toast("扫描失败: " + e.message); }
+      } catch (e) {
+        closeModal();
+        toast("扫描失败: " + e.message);
+      }
     }
 
     function editAcc(id) {
@@ -1227,9 +1247,13 @@ export function renderDashboardHtml(basePath: string): string {
             <div style="flex:1"><label>内地预警(GB)</label><input name="mainland_warn_gb" type="number" value="16" /></div>
             <div style="flex:1"><label>内地停机(GB)</label><input name="mainland_stop_gb" type="number" value="18" /></div>
           </div>
+          <div id="acc-probe-hint" class="loading-stage hidden" style="margin-top:12px;">
+            <span class="spinner" style="width:18px;height:18px;color:var(--accent2);margin-right:0;flex-shrink:0;"></span>
+            <span>正在连接阿里云零副作用探测各项权限并自动发现实例，请稍候...</span>
+          </div>
           <div class="row" style="margin-top:14px;justify-content:flex-end;">
             <button type="button" class="secondary" onclick="closeModal()">取消</button>
-            <button type="submit">保存并检测权限</button>
+            <button type="submit" id="btn-acc-submit">保存并检测权限</button>
           </div>
         </form>
       \`);
@@ -1307,7 +1331,18 @@ export function renderDashboardHtml(basePath: string): string {
       e.preventDefault();
       const fd = new FormData(form);
       const raw = Object.fromEntries(fd.entries());
+      const submitBtn = form.querySelector('button[type="submit"]');
+      const origBtnHtml = submitBtn ? submitBtn.innerHTML : "";
+      const cancelBtn = form.querySelector('button.secondary');
+      const hintEl = $("acc-probe-hint");
       try {
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.innerHTML = '<span class="spinner"></span>' + (id === "f-acc" ? "正在保存并检测权限..." : "处理中...");
+        }
+        if (cancelBtn) cancelBtn.disabled = true;
+        if (id === "f-acc" && hintEl) hintEl.classList.remove("hidden");
+
         let probeResult = null;
         if (id === "f-acc") {
           raw.enable_overseas = fd.get("enable_overseas") ? 1 : 0;
@@ -1345,7 +1380,15 @@ export function renderDashboardHtml(basePath: string): string {
         if (probeResult && probeResult.capabilities) {
           showProbeSummary("账号已添加 · 自动权限检测结果", probeResult);
         }
-      } catch (err) { toast("保存失败: " + err.message); }
+      } catch (err) {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.innerHTML = origBtnHtml;
+        }
+        if (cancelBtn) cancelBtn.disabled = false;
+        if (hintEl) hintEl.classList.add("hidden");
+        toast("保存失败: " + err.message);
+      }
     });
 
     document.querySelectorAll(".tab").forEach((btn) => {
@@ -1409,11 +1452,19 @@ export function renderDashboardHtml(basePath: string): string {
     };
     $("btn-refresh").onclick = () => loadAll().then(() => toast("已从本地数据库刷新展示"));
     $("btn-run-now").onclick = async () => {
+      const btn = $("btn-run-now");
+      const orig = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span>巡检中...';
       try {
         const res = await api("/run-now", { method: "POST" });
         toast("巡检完成：检查 " + res.accountsChecked + " 账号 / " + res.instancesChecked + " 实例，发送 " + res.notificationsSent + " 条通知");
         await loadAll();
       } catch (e) { toast("巡检失败: " + e.message); }
+      finally {
+        btn.disabled = false;
+        btn.innerHTML = orig;
+      }
     };
     $("btn-gen-uuid").onclick = () => {
       $("set-admin-path").value = crypto.randomUUID();

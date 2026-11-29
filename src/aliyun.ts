@@ -103,6 +103,7 @@ export interface PermissionProbeResult {
   warnings: string[];
   discoveredInstances: DiscoveredInstance[];
   regions: Array<{ regionId: string; localName: string }>;
+  detectedSite?: AccountSite;
 }
 
 export function isPermissionDeniedError(err: unknown): boolean {
@@ -113,7 +114,7 @@ export class AliyunClient {
   constructor(
     private readonly keyId: string,
     private readonly secret: string,
-    readonly site: AccountSite,
+    public site: AccountSite,
     private readonly budget?: FetchBudget,
   ) {}
 
@@ -396,11 +397,24 @@ export class AliyunClient {
     });
   }
 
-  billing(action: string, params: Record<string, string>) {
-    const isCn = this.site === "cn";
-    const host = isCn ? "business.aliyuncs.com" : "business.ap-southeast-1.aliyuncs.com";
-    const region = isCn ? "cn-hangzhou" : "ap-southeast-1";
-    return this.call(host, "2017-12-14", action, { RegionId: region, ...params });
+  async billing(action: string, params: Record<string, string>) {
+    const callSite = (site: AccountSite) => {
+      const isCn = site === "cn";
+      const host = isCn ? "business.aliyuncs.com" : "business.ap-southeast-1.aliyuncs.com";
+      const region = isCn ? "cn-hangzhou" : "ap-southeast-1";
+      return this.call(host, "2017-12-14", action, { RegionId: region, ...params });
+    };
+    try {
+      return await callSite(this.site);
+    } catch (err) {
+      if (err instanceof ApiError && /AuthSiteFail/i.test(err.code)) {
+        const altSite: AccountSite = this.site === "cn" ? "intl" : "cn";
+        const res = await callSite(altSite);
+        this.site = altSite;
+        return res;
+      }
+      throw err;
+    }
   }
 }
 
@@ -408,6 +422,8 @@ export async function probeAccountPermissions(
   client: AliyunClient,
   candidateRegions: string[] = ["ap-northeast-1", "cn-hongkong", "ap-southeast-1", "cn-hangzhou"],
 ): Promise<PermissionProbeResult> {
+  const initialSite = client.site;
+  let detectedSite: AccountSite | undefined;
   const capabilities: AccountCapabilities = {
     cdt: false,
     regions: false,
@@ -438,20 +454,19 @@ export async function probeAccountPermissions(
   }
 
   const probeRegionList = [...scanRegions].slice(0, 6);
-  for (const reg of probeRegionList) {
-    try {
-      const list = await client.describeInstances(reg);
+  const ecsResults = await Promise.allSettled(probeRegionList.map((reg) => client.describeInstances(reg)));
+  let ecsDeniedErr: unknown = null;
+  for (const r of ecsResults) {
+    if (r.status === "fulfilled") {
       capabilities.ecs_read = true;
-      discoveredInstances.push(...list);
-    } catch (err) {
-      if (isPermissionDeniedError(err)) {
-        capabilities.ecs_read = false;
-        warnings.push(`ECS 实例读取无权限 (${err instanceof Error ? err.message : "unknown"})`);
-        break;
-      }
+      discoveredInstances.push(...r.value);
+    } else if (isPermissionDeniedError(r.reason) && !ecsDeniedErr) {
+      ecsDeniedErr = r.reason;
     }
   }
-  if (!capabilities.ecs_read && !warnings.some((w) => w.includes("ECS 实例读取"))) {
+  if (!capabilities.ecs_read && ecsDeniedErr) {
+    warnings.push(`ECS 实例读取无权限 (${ecsDeniedErr instanceof Error ? ecsDeniedErr.message : "unknown"})`);
+  } else if (!capabilities.ecs_read) {
     warnings.push("ECS 实例读取异常，请核对区域与 AccessKey");
   }
 
@@ -481,12 +496,18 @@ export async function probeAccountPermissions(
   try {
     await client.billing("QueryAccountBalance", {});
     capabilities.bss = true;
+    if (client.site !== initialSite) {
+      detectedSite = client.site;
+      warnings.push(
+        `检测到该账号实际归属${detectedSite === "cn" ? "中国站 (aliyun.com)" : "国际站 (alibabacloud.com)"}，已自动修正站点配置`,
+      );
+    }
   } catch (err) {
     capabilities.bss = false;
     warnings.push(`费用中心(BSS)无权限或不可用，已自动关闭余额与账单采集 (${err instanceof Error ? err.message : "unknown"})`);
   }
 
-  return { capabilities, warnings, discoveredInstances, regions };
+  return { capabilities, warnings, discoveredInstances, regions, detectedSite };
 }
 
 export function isInterruption(raw: unknown, instanceId: string, resourceId?: unknown, depth = 0): boolean {

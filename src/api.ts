@@ -336,7 +336,7 @@ export async function handleHttpRequest(
       const body = await readJsonBody(request);
       const rawName = String(body.name ?? "").trim();
       const name = rawName || (await store.nextAccountName());
-      const site = (body.site === "cn" ? "cn" : "intl") as AccountSite;
+      let site = (body.site === "cn" ? "cn" : "intl") as AccountSite;
       const keyId = String(body.key_id ?? "").trim();
       const keySecret = String(body.key_secret ?? "").trim();
       let mode = (["readonly", "simulate", "stop", "paused"].includes(String(body.mode))
@@ -356,6 +356,7 @@ export async function handleHttpRequest(
         : await probeAccountPermissions(client, site === "cn" ? ["cn-hangzhou", "cn-hongkong"] : ["ap-northeast-1", "cn-hongkong", "ap-southeast-1"]);
 
       if (probe) {
+        if (probe.detectedSite) site = probe.detectedSite;
         if (!probe.capabilities.cms) enableCloudMonitor = 0;
         if (!probe.capabilities.bss) enableBilling = 0;
         if (probe.capabilities.ecs_power === false && mode === "stop") mode = "readonly";
@@ -503,16 +504,19 @@ export async function handleHttpRequest(
       const insts = await store.listInstances(acc.id);
       const candidateRegions = [...new Set([...insts.map((i) => i.region), "ap-northeast-1", "cn-hongkong", "ap-southeast-1", "cn-hangzhou"])];
       const probe = await probeAccountPermissions(client, candidateRegions);
-      const patches: { enable_cloudmonitor?: number; enable_billing?: number; mode?: AccountMode } = {
+      const patches: { enable_cloudmonitor?: number; enable_billing?: number; mode?: AccountMode; site?: AccountSite } = {
         enable_cloudmonitor: probe.capabilities.cms ? 1 : 0,
         enable_billing: probe.capabilities.bss ? 1 : 0,
       };
+      if (probe.detectedSite) {
+        patches.site = probe.detectedSite;
+      }
       if (probe.capabilities.ecs_power === false && acc.mode === "stop") {
         patches.mode = "readonly";
       }
       await store.updateAccountCapabilities(acc.id, JSON.stringify(probe.capabilities), patches);
       if (probe.regions.length > 0) {
-        await store.putState(`regions-cache:${acc.site}`, {
+        await store.putState(`regions-cache:${probe.detectedSite ?? acc.site}`, {
           time: now,
           regions: normalizeRegionCatalog(probe.regions),
         });

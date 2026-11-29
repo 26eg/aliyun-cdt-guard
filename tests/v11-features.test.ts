@@ -472,3 +472,39 @@ test("renderDashboardHtml produces valid browser JavaScript without broken regex
   assert.ok(match[1].includes(".replace(/^\\/+/, \"\")"));
   assert.ok(!match[1].includes("/^/+/"));
 });
+
+test("billing() automatically falls back on AuthSiteFail and probeAccountPermissions reports detectedSite", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const params = new URLSearchParams(String(init?.body ?? ""));
+    const action = params.get("Action");
+    if (url.includes("cdt.aliyuncs.com")) {
+      return new Response(JSON.stringify({ Code: "OK", TrafficDetails: [{ BusinessRegionId: "cn-hongkong", Traffic: 1 * GB }] }), { status: 200 });
+    }
+    if (action === "DescribeRegions") {
+      return new Response(JSON.stringify({ Code: "OK", Regions: { Region: [{ RegionId: "cn-hongkong", LocalName: "中国（香港）" }] } }), { status: 200 });
+    }
+    if (action === "DescribeInstances") {
+      return new Response(JSON.stringify({ Code: "OK", Instances: { Instance: [] } }), { status: 200 });
+    }
+    if (url.includes("business.aliyuncs.com")) {
+      return new Response(JSON.stringify({ Code: "AuthSiteFail", Message: "auth site failed" }), { status: 400 });
+    }
+    if (url.includes("business.ap-southeast-1.aliyuncs.com")) {
+      return new Response(JSON.stringify({ Code: "OK", Data: { AvailableAmount: "15.00", Currency: "USD" } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ Code: "OK" }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const client = new AliyunClient("LTAI5tSiteTest", "secret", "cn");
+    const probe = await probeAccountPermissions(client, ["cn-hongkong"]);
+    assert.equal(probe.capabilities.bss, true);
+    assert.equal(probe.detectedSite, "intl");
+    assert.equal(client.site, "intl");
+    assert.ok(probe.warnings.some((w) => w.includes("自动修正站点配置")));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

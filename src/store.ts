@@ -262,6 +262,7 @@ export class Store {
       enable_cloudmonitor?: number;
       enable_billing?: number;
       mode?: AccountMode;
+      site?: AccountSite;
     },
   ): Promise<void> {
     await this.db.run(
@@ -270,6 +271,7 @@ export class Store {
         enable_cloudmonitor = COALESCE(?, enable_cloudmonitor),
         enable_billing = COALESCE(?, enable_billing),
         mode = COALESCE(?, mode),
+        site = COALESCE(?, site),
         updated_at = ?
        WHERE id = ?`,
       [
@@ -277,6 +279,7 @@ export class Store {
         patches.enable_cloudmonitor ?? null,
         patches.enable_billing ?? null,
         patches.mode ?? null,
+        patches.site ?? null,
         Date.now(),
         id,
       ],
