@@ -4,7 +4,7 @@
 
 - **开关控制**：仅当环境变量/Secret 设置了 `ADMIN_PASSWORD` 时启用 Web 控制台；未设置时所有 HTTP 请求直接返回 `404`。
 - **路径隐身**：
-  - `ADMIN_PATH` 留空（默认，也兼容 `auto`）：首次启动时自动生成 `/${UUID}` 随机入口路径并写入数据库，同时输出到运行日志并向已配置渠道推送一次通知（仅通知路径，绝不发送密码）。
+  - `ADMIN_PATH` 留空（默认，也兼容 `auto`）：首次访问任意路径或触发 Cron 时自动生成 `/${UUID}` 随机入口路径并写入数据库，同时输出到运行日志并向已配置渠道推送一次通知（仅通知路径，绝不发送密码）。若未配置通知渠道且忘记路径，可直接访问一次 Worker 根域名（返回 404 即已完成生成），再到 Cloudflare D1 **控制台（Console）** 执行 `SELECT value FROM settings WHERE key = 'admin_path';` 获取入口路径。
   - 自定义路径（例如填写 `my-guard`，无需输入开头 `/`）：系统自动规范化为 `/my-guard` 并锁定，在网页设置中禁止修改。
   - 访问除 `<ADMIN_PATH>` 及 `<ADMIN_PATH>/api/*` 之外的任何路径（包括 `/`），一律返回纯 `404 Not Found`，不泄露任何跳转或路径线索。
 - **认证与防爆破**：登录密码使用恒定时间比对；同一来源连续失败 5 次自动锁定 15 分钟；会话 Cookie 启用 `HttpOnly; SameSite=Strict`（HTTPS 下自动启用 `Secure`）及 HMAC-SHA256 防篡改签名。
@@ -86,10 +86,10 @@
 
 ---
 
-## 5. 从 v1.0 升级到 v1.1 的 D1 数据库迁移
+## 5. 数据库自动建表与 v1.0 → v1.1 自动升级
 
-- **VPS / Docker**：启动时自动执行 `migrations/0002_v11_enhancements.sql`，无需手动操作。
-- **Cloudflare Workers（通过 Dashboard Git 自动部署）**：若之前手动跳过 D1 迁移，请在 Cloudflare Dashboard → **D1 SQL 数据库 → 控制台** 执行 `migrations/0002_v11_enhancements.sql` 中的 SQL 语句，或在本地运行 `npm run deploy`（会自动执行迁移）。
+- **Cloudflare Workers & VPS / Docker 统一全自动初始化**：Worker 首次收到 HTTP 请求或触发 Cron 时（以及 VPS / Docker 启动时）都会幂等检查并自动创建所需表结构与索引，若检测到 v1.0 旧表会自动安全补齐 v1.1 新增字段，**一键部署全程无需手动执行建表 SQL**。
+- 如需通过 CLI 手动应用 D1 迁移文件，仍可使用 `npm run db:remote`。
 
 ---
 

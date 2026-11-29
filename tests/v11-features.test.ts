@@ -9,6 +9,7 @@ import { SqliteAdapter } from "../src/db-sqlite.ts";
 import { downsampleTrafficHistory, forecastMonthUsage, GB, shouldSpotKeepAlive } from "../src/policy.ts";
 import { regionNameZh } from "../src/regions.ts";
 import { Store } from "../src/store.ts";
+import { ensureSchema } from "../src/schema.ts";
 import { handleTelegramUpdate } from "../src/telegram-bot.ts";
 
 const migrationsDir = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
@@ -424,5 +425,40 @@ test("Outbound rate EIP acs_vpc_eip net_tx.rate fallback and IPv6-only InternetO
     assert.equal(v6Rate.rateBps, 950_000);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test("ensureSchema bootstraps blank DB and upgrades v1.0 schema idempotently", async () => {
+  const { readFileSync } = await import("node:fs");
+  const blankDb = new SqliteAdapter(":memory:");
+  try {
+    await ensureSchema(blankDb);
+    await ensureSchema(blankDb); // idempotent second call
+    const res = await handleHttpRequest(
+      new Request("https://guard.example/"),
+      { ADMIN_PASSWORD: "Pass1!", ADMIN_PATH: "auto" },
+      blankDb,
+    );
+    assert.equal(res.status, 404);
+    const adminPathRow = await blankDb.first<{ value: string }>(
+      "SELECT value FROM settings WHERE key = 'admin_path'",
+    );
+    assert.match(adminPathRow?.value ?? "", /^\/[0-9a-f-]{36}$/);
+  } finally {
+    blankDb.close();
+  }
+
+  const v1Db = new SqliteAdapter(":memory:");
+  try {
+    await v1Db.exec(readFileSync(join(migrationsDir, "0001_initial.sql"), "utf8"));
+    await ensureSchema(v1Db);
+    const cols = await v1Db.all<{ name: string }>("PRAGMA table_info(accounts)");
+    assert.ok(cols.some((c) => c.name === "enable_overseas"));
+    assert.ok(cols.some((c) => c.name === "last_balance_text"));
+    const instCols = await v1Db.all<{ name: string }>("PRAGMA table_info(instances)");
+    assert.ok(instCols.some((c) => c.name === "last_public_ipv6"));
+    assert.ok(instCols.some((c) => c.name === "spot_keepalive"));
+  } finally {
+    v1Db.close();
   }
 });

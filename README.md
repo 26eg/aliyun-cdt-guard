@@ -65,11 +65,23 @@ npx wrangler d1 create aliyun-cdt-guard
 # 将返回的 database_id 填入 wrangler.jsonc
 npx wrangler secret put ADMIN_PASSWORD
 npx wrangler secret put ENCRYPTION_KEY
-npm run deploy
+npm run deploy   # Worker 首次请求或 Cron 触发时会自动初始化 D1 表结构（也可手动执行 npm run db:remote）
 ```
 
 ### 3. 获取安全入口并登录
-- 若保持 `ADMIN_PATH=auto`，首次触发 Cron（1 分钟内）或通过 `wrangler tail` 查看日志即可看到自动生成的 `/<UUID>` 路径（即 `https://<你的域名>/<UUID>`）；若在环境变量提前配过通知渠道，系统也会推送该入口路径。
+若你在部署时把 `ADMIN_PATH` 改为了自定义路径（如 `my-guard`），直接访问 `https://<你的Worker域名>/my-guard` 输入 `ADMIN_PASSWORD` 即可登录；若保持默认 `auto` 自动生成随机 UUID 路径，可通过以下 **任意一种方式** 获取完整入口：
+
+1. **方式 A（推荐，10 秒查到，不怕错过实时日志）—— 通过 D1 控制台查询**：
+   1. 部署成功后，先用浏览器访问一次你的 Worker 根域名（返回 `404` 属正常隔离行为，此请求会自动完成 D1 建表并生成随机安全入口）；
+   2. 打开 Cloudflare Dashboard → **存储和数据库（Storage & Databases）→ D1 SQL Database** → 点开新建的数据库 → **控制台（Console）**；
+   3. 执行下方 SQL：
+      ```sql
+      SELECT value FROM settings WHERE key = 'admin_path';
+      ```
+   4. 将返回的 `value`（例如 `/a1b2c3d4-...`）拼接在 Worker 域名后面访问，输入 `ADMIN_PASSWORD` 登录。
+2. **方式 B —— 通过 Worker 实时日志查看**：
+   - 等待约 1 分钟触发首次 Cron（或在控制台打开 **Observability / Logs**），搜索 `[aliyun-cdt-guard] Generated secret Web admin path:` 即可看到生成的 `/<UUID>` 路径（若提前配过通知渠道，系统也会自动推送）。
+
 - 强烈建议在 Cloudflare Workers 绑定自定义域名并开启免费的 **Cloudflare Zero Trust Access** 保护。
 
 ### 4. 从 Cloudflare 完全卸载

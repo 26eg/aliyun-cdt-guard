@@ -10,7 +10,8 @@
     "dev": "wrangler dev --test-scheduled",
     "start:node": "node --disable-warning=ExperimentalWarning --experimental-transform-types src/node-server.ts",
     "db:local": "wrangler d1 migrations apply DB --local",
-    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "db:remote": "wrangler d1 migrations apply DB --remote",
+    "deploy": "wrangler deploy",
     "build:check": "wrangler deploy --dry-run --outdir dist"
   },
   "devDependencies": {
