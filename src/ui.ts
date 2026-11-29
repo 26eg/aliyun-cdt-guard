@@ -1012,7 +1012,7 @@ export function renderDashboardHtml(basePath: string): string {
         if (el.value === "regions") actions.push("ecs:DescribeRegions");
         if (el.value === "power") actions.push("ecs:StopInstance", "ecs:StartInstance", "ecs:RebootInstance");
         if (el.value === "cms") actions.push("cms:DescribeMetricList", "cms:DescribeSystemEventAttribute");
-        if (el.value === "bss") actions.push("bss:QueryAccountBalance", "bss:QueryBillOverview");
+        if (el.value === "bss") actions.push("bss:DescribeAcccount", "bss:DescribeBillList");
       });
       box.textContent = JSON.stringify({ Version: "1", Statement: [{ Effect: "Allow", Action: actions, Resource: "*" }] }, null, 2);
     }
