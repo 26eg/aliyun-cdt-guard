@@ -9,8 +9,21 @@ export class ApiError extends Error {
     readonly operation: string,
     readonly code: string,
     readonly retryable = false,
+    readonly requestId: string | null = null,
+    readonly outcomeUncertain = false,
   ) {
     super(`${operation}: ${code}`);
+  }
+}
+
+export function getRequestId(payload: Record<string, unknown>): string | null {
+  const id = payload.RequestId ?? payload.requestId;
+  return typeof id === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(id) ? id : null;
+}
+
+export class CdtResponseError extends Error {
+  constructor(readonly code: string, readonly requestId: string | null) {
+    super(code);
   }
 }
 
@@ -88,6 +101,16 @@ export interface DiscoveredInstance {
   chargeType: string | null;
 }
 
+export interface EcsSystemEvent {
+  id: string;
+  time: number | null;
+}
+
+export interface EcsStateEvent {
+  status: "Stopped" | "Running";
+  time: number;
+}
+
 export interface AccountCapabilities {
   cdt: boolean;
   regions: boolean;
@@ -109,7 +132,7 @@ export interface PermissionProbeResult {
 export function isPermissionDeniedError(err: unknown): boolean {
   return (
     err instanceof ApiError &&
-    (/NoPermission|Unauthorized|Forbidden/i.test(err.code) || err.code === "403" || err.code === "HTTP_403")
+    (/NoPermission|Unauthorized|Forbidden|AccessDenied/i.test(err.code) || /^(?:HTTP_)?(?:401|403)(?:_|$)/.test(err.code))
   );
 }
 
@@ -149,17 +172,16 @@ export class AliyunClient {
       if (response.status >= 300 && response.status < 400) {
         throw new ApiError(action, `HTTP_${response.status}_redirect`, false);
       }
-      if (response.status === 429 || response.status >= 500) {
-        throw new ApiError(action, `HTTP_${response.status}`, true);
-      }
       const rawText = await response.text();
       let parsed: unknown;
       try {
-        parsed = JSON.parse(rawText);
+        parsed = record(JSON.parse(rawText));
       } catch {
-        throw new ApiError(action, `HTTP_${response.status}_non_json`, false);
+        const retryable = response.status === 429 || response.status >= 500;
+        throw new ApiError(action, `HTTP_${response.status}_invalid_response`, retryable, null, response.ok || response.status >= 500);
       }
       const payload = record(parsed);
+      const requestId = getRequestId(payload);
       const code = String(payload.Code ?? (response.ok ? "OK" : `HTTP_${response.status}`));
       if (
         !response.ok ||
@@ -170,20 +192,24 @@ export class AliyunClient {
         throw new ApiError(
           action,
           /^[A-Za-z0-9._-]{1,80}$/.test(code) ? code : "api_error",
-          /Throttl|ServiceUnavailable|FlowControl|InternalError|RequestTimeout/i.test(code),
+          response.status === 429 || response.status >= 500 || /Throttl|ServiceUnavailable|FlowControl|InternalError|RequestTimeout/i.test(code),
+          requestId,
+          response.status >= 500 || /RequestTimeout|InternalError/i.test(code),
         );
       }
       return payload;
     } catch (error) {
       if (error instanceof BudgetExceededError) throw error;
-      const errDetail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      const timedOut = error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name);
       const failure =
         error instanceof ApiError
           ? error
           : new ApiError(
               action,
-              `transport(${host}): ${errDetail.slice(0, 120)}`,
-              error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError"),
+              timedOut ? "timeout" : "transport",
+              error instanceof TypeError || timedOut,
+              null,
+              true,
             );
       if (!retry || !failure.retryable) throw failure;
       await new Promise((resolve) => setTimeout(resolve, 250));
@@ -195,12 +221,17 @@ export class AliyunClient {
     return this.call(`ecs.${region}.aliyuncs.com`, "2014-05-26", action, { RegionId: region, ...params }, retry);
   }
 
-  async listTraffic(): Promise<TrafficPoolResult> {
+  async listTraffic(retry = true): Promise<TrafficPoolResult & { requestId: string | null }> {
     const data = await this.call("cdt.aliyuncs.com", "2021-08-13", "ListCdtInternetTraffic", {
       RegionId: "cn-hongkong",
-    });
-    const details = data.TrafficDetails ?? (data.Data ? record(data.Data).TrafficDetails : undefined);
-    return trafficPools(details);
+    }, retry);
+    const requestId = getRequestId(data);
+    try {
+      const details = data.TrafficDetails ?? (data.Data ? record(data.Data).TrafficDetails : undefined);
+      return { ...trafficPools(details), requestId };
+    } catch (err) {
+      throw new CdtResponseError(err instanceof Error ? err.message : "invalid_response", requestId);
+    }
   }
 
   async describeInstances(region: string, instanceIds?: string[]): Promise<DiscoveredInstance[]> {
@@ -212,7 +243,8 @@ export class AliyunClient {
       params.InstanceIds = JSON.stringify(instanceIds);
     }
     const data = await this.ecs(region, "DescribeInstances", params);
-    const rawList = data.Instances ? (record(data.Instances).Instance ?? []) : [];
+    const rawList = data.Instances ? record(data.Instances).Instance : undefined;
+    if (rawList === undefined && (data.TotalCount === 0 || data.TotalCount === "0")) return [];
     return rows(rawList).map((row) => {
       const addresses = row.PublicIpAddress ? record(row.PublicIpAddress).IpAddress : undefined;
       const eipObj = row.EipAddress ? record(row.EipAddress) : null;
@@ -380,24 +412,37 @@ export class AliyunClient {
     return null;
   }
 
-  async interruptions(region: string, instanceId: string, now: number): Promise<string[]> {
+  private async ecsEvents(region: string, instanceId: string, name: string, from: number, to: number) {
     const data = await this.call(`metrics.${region}.aliyuncs.com`, "2019-01-01", "DescribeSystemEventAttribute", {
       Product: "ECS",
       RegionId: region,
-      Name: "Instance:PreemptibleInstanceInterruption",
-      StartTime: String(now - 900_000),
-      EndTime: String(now),
+      Name: name,
+      StartTime: String(from),
+      EndTime: String(to),
       PageSize: "50",
       SearchKeywords: instanceId,
     });
     const events = data.SystemEvents ? record(data.SystemEvents).SystemEvent : data.SystemEvent;
     if (!events) return [];
-    return rows(events).flatMap((event) => {
-      if (event.Name && event.Name !== "Instance:PreemptibleInstanceInterruption") return [];
+    return rows(events).filter((event) => !event.Name || event.Name === name);
+  }
+
+  async interruptions(region: string, instanceId: string, now: number): Promise<EcsSystemEvent[]> {
+    const events = await this.ecsEvents(region, instanceId, "Instance:PreemptibleInstanceInterruption", now - 900_000, now);
+    return events.flatMap((event) => {
       if (!isInterruption(event.Content, instanceId, event.ResourceId)) return [];
       const key = event.EventId ?? event.Id ?? event.Time;
       if (typeof key !== "string" && typeof key !== "number") throw new Error("missing_event_id");
-      return [String(key)];
+      return [{ id: String(key), time: eventTime(event.Time) }];
+    });
+  }
+
+  async instanceStateEvents(region: string, instanceId: string, from: number, to: number): Promise<EcsStateEvent[]> {
+    const events = await this.ecsEvents(region, instanceId, "Instance:StateChange", from, to);
+    return events.flatMap((event) => {
+      const status = instanceEventState(event.Content, instanceId, event.ResourceId);
+      const time = eventTime(event.Time);
+      return status && time !== null ? [{ status, time }] : [];
     });
   }
 
@@ -447,7 +492,10 @@ export async function probeAccountPermissions(
     capabilities.cdt = true;
     for (const r of traffic.regions) scanRegions.add(r.region);
   } catch (err) {
-    if (isPermissionDeniedError(err)) {
+    if (err instanceof CdtResponseError && err.code === "empty_traffic") {
+      capabilities.cdt = true;
+      warnings.push("CDT 接口已获授权，本轮返回空明细。");
+    } else if (isPermissionDeniedError(err)) {
       warnings.push(`CDT 流量查询无权限 (${err instanceof Error ? err.message : "unknown"})`);
     } else {
       warnings.push(`CDT 流量查询临时超时或网络抖动，可重新点击「检测权限」重试 (${err instanceof Error ? err.message : "unknown"})`);
@@ -526,17 +574,57 @@ export async function probeAccountPermissions(
   return { capabilities, warnings, discoveredInstances, regions, detectedSite };
 }
 
+function eventTime(value: unknown): number | null {
+  const time = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof time === "number" && Number.isSafeInteger(time) && time > 0 && time < 8.64e15 ? time : null;
+}
+
+function matchesInstance(resource: unknown, instanceId: string): boolean {
+  return typeof resource === "string" && (resource === instanceId || resource.endsWith("/" + instanceId));
+}
+
+function instanceEventState(raw: unknown, instanceId: string, resource: unknown, depth = 0): EcsStateEvent["status"] | null {
+  if (depth > 4 || raw === null || raw === undefined) return null;
+  if (typeof raw === "string") {
+    try {
+      return instanceEventState(JSON.parse(raw), instanceId, resource, depth + 1);
+    } catch {
+      return null;
+    }
+  }
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      const status = instanceEventState(entry, instanceId, resource, depth + 1);
+      if (status) return status;
+    }
+    return null;
+  }
+  if (typeof raw !== "object") return null;
+  const item = record(raw);
+  const target = item.resourceId ?? item.instanceId ?? resource;
+  const status = item.state ?? item.status;
+  if (matchesInstance(target, instanceId) && (status === "Running" || status === "Stopped")) return status;
+  return instanceEventState(item.content, instanceId, target, depth + 1);
+}
+
 export function isInterruption(raw: unknown, instanceId: string, resourceId?: unknown, depth = 0): boolean {
   if (depth > 4 || raw == null) return false;
-  if (typeof raw === "string") return isInterruption(JSON.parse(raw), instanceId, resourceId, depth + 1);
+  if (typeof raw === "string") {
+    try {
+      return isInterruption(JSON.parse(raw), instanceId, resourceId, depth + 1);
+    } catch {
+      return false;
+    }
+  }
   if (Array.isArray(raw)) return raw.some((entry) => isInterruption(entry, instanceId, resourceId, depth + 1));
+  if (typeof raw !== "object") return false;
   const event = record(raw);
   const resource = event.resourceId ?? resourceId;
   if (event.action === "delete") {
     const id = event.instanceId ?? event.instanceID;
     return (
       id === instanceId ||
-      (id == null && typeof resource === "string" && (resource === instanceId || resource.endsWith("/" + instanceId)))
+      (id == null && matchesInstance(resource, instanceId))
     );
   }
   return isInterruption(event.content, instanceId, resource, depth + 1);

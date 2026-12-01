@@ -1,4 +1,5 @@
-import { AliyunClient, probeAccountPermissions, type AccountCapabilities } from "./aliyun.ts";
+import { AliyunClient, getRequestId, probeAccountPermissions, type AccountCapabilities } from "./aliyun.ts";
+import { cdtStateKeys, currentCdtStatus, currentTraffic, readAccountCdtState } from "./cdt.ts";
 import {
   bootstrapFromEnv,
   getDailyReportHourUtc8,
@@ -14,6 +15,7 @@ import type { Db } from "./db.ts";
 import { getRegionCatalogForAccount, runCronTick } from "./monitor.ts";
 import { maskChannelConfig, sendNotification } from "./notify.ts";
 import {
+  billingCycle,
   forecastMonthUsage,
   GB,
   normalizeHistoryRange,
@@ -21,11 +23,12 @@ import {
   type AccountMode,
   type AccountSite,
   type StopPolicy,
-  type TrafficSample,
 } from "./policy.ts";
+import { startWithIntent, stopWithIntent } from "./power.ts";
 import { getFallbackRegions, normalizeRegionCatalog, type RegionInfo } from "./regions.ts";
 import { Store, type AccountRow, type ChannelRow, type ChannelType, type InstanceRow } from "./store.ts";
 import { handleTelegramUpdate, registerTelegramWebhook } from "./telegram-bot.ts";
+import { BILLING_TIME_ZONE, normalizeDisplayTimeZone } from "./time.ts";
 import { renderDashboardHtml } from "./ui.ts";
 
 const COOKIE_NAME = "cdt_guard_session";
@@ -199,43 +202,51 @@ export async function handleHttpRequest(
     const historyRange = normalizeHistoryRange(url.searchParams.get("range"));
     const hist = await store.listTrafficHistoryWindow(historyRange, now);
     const tgCommandsEnabled = (await store.getSetting("tg_commands_enabled")) === "1";
+    const displayTimeZone = normalizeDisplayTimeZone(await store.getSetting("display_time_zone")) ?? BILLING_TIME_ZONE;
 
     const intlCache = await store.getState<{ regions: RegionInfo[] }>("regions-cache:intl");
     const cnCache = await store.getState<{ regions: RegionInfo[] }>("regions-cache:cn");
     const regionsCatalog = intlCache?.regions ?? cnCache?.regions ?? getFallbackRegions();
 
-    const accountsWithTraffic = await Promise.all(
-      accounts.map(async (acc) => {
-        const overseas = await store.getState<TrafficSample>(`traffic:${acc.id}:overseas`);
-        const mainland = await store.getState<TrafficSample>(`traffic:${acc.id}:mainland`);
-        return {
-          id: acc.id,
-          name: acc.name,
-          site: acc.site,
-          key_id_masked: maskSecret(acc.key_id),
-          mode: acc.mode,
-          overseas_quota_gb: acc.overseas_quota_gb,
-          overseas_warn_gb: acc.overseas_warn_gb,
-          overseas_stop_gb: acc.overseas_stop_gb,
-          mainland_quota_gb: acc.mainland_quota_gb,
-          mainland_warn_gb: acc.mainland_warn_gb,
-          mainland_stop_gb: acc.mainland_stop_gb,
-          enable_overseas: acc.enable_overseas,
-          enable_mainland: acc.enable_mainland,
-          enable_cloudmonitor: acc.enable_cloudmonitor,
-          enable_billing: acc.enable_billing,
-          capabilities: safeParseJson<AccountCapabilities>(acc.capabilities_json),
-          last_balance_text: acc.last_balance_text,
-          last_bill_text: acc.last_bill_text,
-          enabled: acc.enabled,
-          source: acc.source,
-          overseas,
-          mainland,
-          overseas_forecast: overseas ? forecastMonthUsage(overseas.bytes, now, acc.overseas_stop_gb * GB) : null,
-          mainland_forecast: mainland ? forecastMonthUsage(mainland.bytes, now, acc.mainland_stop_gb * GB) : null,
-        };
-      }),
-    );
+    const cycle = billingCycle(now);
+    const trafficStates = await store.getStates(accounts.flatMap((account) => cdtStateKeys(account.id)));
+    const accountsWithTraffic = accounts.map((acc) => {
+      const traffic = readAccountCdtState(trafficStates, acc.id);
+      const overseas = currentTraffic(traffic, "overseas", cycle);
+      const mainland = currentTraffic(traffic, "mainland", cycle);
+      const overseasStatus = currentCdtStatus(traffic, "overseas", cycle);
+      const mainlandStatus = currentCdtStatus(traffic, "mainland", cycle);
+      return {
+        id: acc.id,
+        name: acc.name,
+        site: acc.site,
+        key_id_masked: maskSecret(acc.key_id),
+        mode: acc.mode,
+        overseas_quota_gb: acc.overseas_quota_gb,
+        overseas_warn_gb: acc.overseas_warn_gb,
+        overseas_stop_gb: acc.overseas_stop_gb,
+        mainland_quota_gb: acc.mainland_quota_gb,
+        mainland_warn_gb: acc.mainland_warn_gb,
+        mainland_stop_gb: acc.mainland_stop_gb,
+        enable_overseas: acc.enable_overseas,
+        enable_mainland: acc.enable_mainland,
+        enable_cloudmonitor: acc.enable_cloudmonitor,
+        enable_billing: acc.enable_billing,
+        capabilities: safeParseJson<AccountCapabilities>(acc.capabilities_json),
+        last_balance_text: acc.last_balance_text,
+        last_bill_text: traffic.bills?.billCycle === cycle ? acc.last_bill_text : null,
+        enabled: acc.enabled,
+        source: acc.source,
+        overseas,
+        mainland,
+        last_valid_traffic: traffic.lastValid,
+        cdt: { overseas: overseasStatus, mainland: mainlandStatus },
+        overseas_forecast: overseas && overseasStatus?.code === "ok"
+          ? forecastMonthUsage(overseas.bytes, now, acc.overseas_stop_gb * GB) : null,
+        mainland_forecast: mainland && mainlandStatus?.code === "ok"
+          ? forecastMonthUsage(mainland.bytes, now, acc.mainland_stop_gb * GB) : null,
+      };
+    });
 
     const maskedChannels = await Promise.all(
       channels.map(async (ch) => {
@@ -264,12 +275,14 @@ export async function handleHttpRequest(
       history: hist.points,
       history_range: hist.range,
       history_bucket_ms: hist.bucketMs,
+      billing_cycle: cycle,
       regions_catalog: regionsCatalog,
       settings: {
         poll_interval_minutes: pollInterval,
         daily_report_hour_utc8: reportHour,
         log_retention_days: retentionDays,
         tg_commands_enabled: tgCommandsEnabled,
+        display_time_zone: displayTimeZone,
         admin_path: adminPath,
         admin_path_locked: resolvedPath.lockedByEnv,
       },
@@ -289,42 +302,49 @@ export async function handleHttpRequest(
   if (subPath === "/api/settings" && request.method === "PUT") {
     try {
       const body = await readJsonBody(request);
+      const settings: Array<[string, string]> = [];
+      if (body.display_time_zone !== undefined) {
+        const timeZone = normalizeDisplayTimeZone(body.display_time_zone);
+        if (!timeZone) return json({ error: "请选择有效的 IANA 时区" }, 400);
+        settings.push(["display_time_zone", timeZone]);
+      }
       if (body.poll_interval_minutes !== undefined) {
         const interval = Math.floor(Number(body.poll_interval_minutes));
         if (!Number.isFinite(interval) || interval < 1 || interval > 60) {
           return json({ error: "巡检间隔必须为 1~60 分钟" }, 400);
         }
-        await store.setSetting("poll_interval_minutes", String(interval));
+        settings.push(["poll_interval_minutes", String(interval)]);
       }
       if (body.daily_report_hour_utc8 !== undefined) {
         const hour = Math.floor(Number(body.daily_report_hour_utc8));
         if (!Number.isFinite(hour) || hour < 0 || hour > 23) {
           return json({ error: "日报时间必须为 0~23" }, 400);
         }
-        await store.setSetting("daily_report_hour_utc8", String(hour));
+        settings.push(["daily_report_hour_utc8", String(hour)]);
       }
       if (body.log_retention_days !== undefined) {
         const days = Math.floor(Number(body.log_retention_days));
         if (!Number.isFinite(days) || days < 1 || days > 365) {
           return json({ error: "日志保留天数必须为 1~365 天" }, 400);
         }
-        await store.setSetting("log_retention_days", String(days));
+        settings.push(["log_retention_days", String(days)]);
       }
       if (body.tg_commands_enabled !== undefined) {
-        await store.setSetting("tg_commands_enabled", body.tg_commands_enabled ? "1" : "0");
+        settings.push(["tg_commands_enabled", body.tg_commands_enabled ? "1" : "0"]);
       }
       let nextPath = adminPath;
       if (!resolvedPath.lockedByEnv) {
         if (body.regenerate_admin_path === true) {
           nextPath = `/${crypto.randomUUID()}`;
-          await store.setSetting("admin_path", nextPath);
+          settings.push(["admin_path", nextPath]);
         } else if (typeof body.admin_path === "string") {
           const cleaned = body.admin_path.trim().replace(/^\/+|\/+$/g, "");
           nextPath = cleaned ? normalizeAdminPath(cleaned) : `/${crypto.randomUUID()}`;
-          await store.setSetting("admin_path", nextPath);
+          settings.push(["admin_path", nextPath]);
         }
       }
-      await store.addAuditLog("admin", "update_settings", "system", `admin_path=${nextPath}`);
+      await store.setSettings(settings);
+      await store.addAuditLog("admin", "update_settings", "system", settings.map(([key]) => key).join(", "));
       return json({ ok: true, admin_path: nextPath });
     } catch (err) {
       return json({ error: err instanceof Error ? err.message : "invalid_settings" }, 400);
@@ -697,22 +717,21 @@ export async function handleHttpRequest(
       const action = String(body.action ?? "");
       const secret = await decryptSecret(acc.key_secret_enc, master);
       const client = new AliyunClient(acc.key_id, secret, acc.site);
+      let result: Record<string, unknown>;
       if (action === "start") {
-        await client.startInstance(inst.region, inst.instance_id);
+        result = await startWithIntent(store, client, inst);
         await store.updateInstanceRuntime(inst.id, "Starting", inst.last_public_ip, inst.last_public_ipv6, inst.last_rate_mbps, now);
-      } else if (action === "stop_keep_charging") {
-        await client.stopInstance(inst.region, inst.instance_id, "KeepCharging");
-        await store.updateInstanceRuntime(inst.id, "Stopping", inst.last_public_ip, inst.last_public_ipv6, inst.last_rate_mbps, now);
-      } else if (action === "stop_charging") {
-        await client.stopInstance(inst.region, inst.instance_id, "StopCharging");
+      } else if (action === "stop_keep_charging" || action === "stop_charging") {
+        result = await stopWithIntent(store, client, inst, action === "stop_charging" ? "StopCharging" : "KeepCharging", "manual", Date.now());
         await store.updateInstanceRuntime(inst.id, "Stopping", inst.last_public_ip, inst.last_public_ipv6, inst.last_rate_mbps, now);
       } else if (action === "reboot") {
-        await client.rebootInstance(inst.region, inst.instance_id);
+        result = await client.rebootInstance(inst.region, inst.instance_id);
       } else {
         return json({ error: "unsupported_action" }, 400);
       }
-      await store.addAuditLog("admin", `manual_${action}`, inst.instance_id, inst.region);
-      return json({ ok: true });
+      const requestId = getRequestId(result);
+      await store.addAuditLog("admin", `manual_${action}`, inst.instance_id, inst.region + (requestId ? ` · RequestId ${requestId}` : ""));
+      return json({ ok: true, request_id: requestId });
     } catch (err) {
       return json({ error: err instanceof Error ? err.message : "instance_action_failed" }, 400);
     }
@@ -841,19 +860,23 @@ export async function handleHttpRequest(
     const tab = url.searchParams.get("tab") ?? "all";
     const page = Math.max(1, Number(url.searchParams.get("page") ?? "1") || 1);
     const pageSize = Math.max(1, Math.min(50, Number(url.searchParams.get("pageSize") ?? "10") || 10));
+    const query = (url.searchParams.get("q") ?? "").trim();
+    if ([...query].length > 120 || query.includes("\0")) {
+      return json({ error: "日志关键词最多 120 个字符" }, 400);
+    }
     if (tab === "runs") {
-      return json({ tab, ...(await store.listRunsPaginated(page, pageSize)) });
+      return json({ tab, ...(await store.listRunsPaginated(page, pageSize, query)) });
     }
     if (tab === "events") {
-      return json({ tab, ...(await store.listEventsPaginated(page, pageSize)) });
+      return json({ tab, ...(await store.listEventsPaginated(page, pageSize, query)) });
     }
     if (tab === "audits") {
-      return json({ tab, ...(await store.listAuditLogsPaginated(page, pageSize)) });
+      return json({ tab, ...(await store.listAuditLogsPaginated(page, pageSize, query)) });
     }
     const [runs, events, audits] = await Promise.all([
-      store.listRunsPaginated(page, pageSize),
-      store.listEventsPaginated(page, pageSize),
-      store.listAuditLogsPaginated(page, pageSize),
+      store.listRunsPaginated(page, pageSize, query),
+      store.listEventsPaginated(page, pageSize, query),
+      store.listAuditLogsPaginated(page, pageSize, query),
     ]);
     return json({ runs, events, audits });
   }
@@ -940,6 +963,10 @@ export async function handleHttpRequest(
       for (const s of parsed.settings ?? []) {
         if (["poll_interval_minutes", "daily_report_hour_utc8", "log_retention_days"].includes(s.key)) {
           await store.setSetting(s.key, s.value);
+        }
+        if (s.key === "display_time_zone") {
+          const timeZone = normalizeDisplayTimeZone(s.value);
+          if (timeZone) await store.setSetting(s.key, timeZone);
         }
       }
       await store.addAuditLog("admin", "import_backup", "system", `acc=${accCount} inst=${instCount} ch=${chCount}`);

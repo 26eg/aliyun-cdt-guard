@@ -1,10 +1,12 @@
-import { AliyunClient } from "./aliyun.ts";
+import { AliyunClient, getRequestId } from "./aliyun.ts";
+import { cdtStateKeys, currentCdtStatus, currentTraffic, readAccountCdtState } from "./cdt.ts";
 import { getMasterSecret, type RuntimeEnv } from "./config.ts";
 import { decryptSecret } from "./crypto.ts";
 import type { Db } from "./db.ts";
 import { runCronTick } from "./monitor.ts";
 import { sendNotification } from "./notify.ts";
 import { billingCycle, forecastMonthUsage, GB } from "./policy.ts";
+import { startWithIntent, stopWithIntent } from "./power.ts";
 import { regionNameZh } from "./regions.ts";
 import { Store, type ChannelRow } from "./store.ts";
 
@@ -102,15 +104,19 @@ export async function handleTelegramUpdate(
   if (cmd === "/status") {
     const accounts = await store.listAccounts();
     const instances = await store.listInstances();
+    const states = await store.getStates(accounts.flatMap((account) => cdtStateKeys(account.id)));
     const lines: string[] = [];
     for (const acc of accounts) {
-      const os = await store.getState<{ bytes: number; cycle: string }>(`traffic:${acc.id}:overseas`);
-      const ml = await store.getState<{ bytes: number; cycle: string }>(`traffic:${acc.id}:mainland`);
-      const osStr = acc.enable_overseas && os?.cycle === cycle ? `海外 ${gb(os.bytes)} / ${acc.overseas_quota_gb} GB` : "";
-      const mlStr = acc.enable_mainland && ml?.cycle === cycle ? `内地 ${gb(ml.bytes)} / ${acc.mainland_quota_gb} GB` : "";
-      const fc = acc.enable_overseas && os?.cycle === cycle ? forecastMonthUsage(os.bytes, now, acc.overseas_stop_gb * GB) : null;
+      const state = readAccountCdtState(states, acc.id);
+      const os = currentTraffic(state, "overseas", cycle);
+      const ml = currentTraffic(state, "mainland", cycle);
+      const osStr = acc.enable_overseas ? (os ? `海外 ${gb(os.bytes)} / ${acc.overseas_quota_gb} GB` : "海外本月暂无数据") : "";
+      const mlStr = acc.enable_mainland ? (ml ? `内地 ${gb(ml.bytes)} / ${acc.mainland_quota_gb} GB` : "内地本月暂无数据") : "";
+      const fc = acc.enable_overseas && os && currentCdtStatus(state, "overseas", cycle)?.code === "ok"
+        ? forecastMonthUsage(os.bytes, now, acc.overseas_stop_gb * GB) : null;
       const fcStr = fc ? `预计月底 ${gb(fc.projectedBytes)}` : "";
-      const fin = [acc.last_balance_text ? `余额 ${acc.last_balance_text}` : "", acc.last_bill_text ? `账单 ${acc.last_bill_text}` : ""]
+      const fin = [acc.last_balance_text ? `余额 ${acc.last_balance_text}` : "",
+        state.bills?.billCycle === cycle && acc.last_bill_text ? `账单 ${acc.last_bill_text}` : ""]
         .filter(Boolean)
         .join(" | ");
       lines.push(`【${acc.name}】(${acc.mode})`);
@@ -132,14 +138,17 @@ export async function handleTelegramUpdate(
   if (cmd === "/run") {
     const res = await runCronTick(env, db, now, now, { force: true, subrequestLimit });
     await store.addAuditLog("tg-bot", "manual_run_now", chatId, JSON.stringify(res));
-    const msgText = `巡检完成：检查 ${res.accountsChecked} 个账号 / ${res.instancesChecked} 台实例，投递 ${res.notificationsSent} 条通知。`;
-    await replyTg(matched.cfg, "✅ 立即巡检完成", msgText);
+    const msgText = res.reason === "lock_busy"
+      ? "已有巡检正在执行。"
+      : `检查 ${res.accountsChecked} 个账号 / ${res.instancesChecked} 台实例，投递 ${res.notificationsSent} 条通知。` +
+        (res.budgetExhausted ? "达到调用预算，剩余工作将延后。" : "");
+    await replyTg(matched.cfg, "立即巡检", msgText);
     return { handled: true, reply: msgText };
   }
 
   if (cmd === "/stop" || cmd === "/stop_charging" || cmd === "/start") {
     if (!arg) {
-      const tip = `请在指令后附带实例 ID 或后 4 位，例如：${cmd} 3yvtung`;
+      const tip = `请在指令后附带实例 ID 或后 4 位，例如：${cmd} a1b2`;
       await replyTg(matched.cfg, "⚠️ 缺少实例标识", tip);
       return { handled: true, reply: tip };
     }
@@ -161,15 +170,17 @@ export async function handleTelegramUpdate(
     try {
       const secret = await decryptSecret(acc.key_secret_enc, master);
       const client = new AliyunClient(acc.key_id, secret, acc.site);
+      let result: Record<string, unknown>;
       if (cmd === "/start") {
-        await client.startInstance(inst.region, inst.instance_id);
+        result = await startWithIntent(store, client, inst);
         await store.updateInstanceRuntime(inst.id, "Starting", inst.last_public_ip, inst.last_public_ipv6, inst.last_rate_mbps, now);
       } else {
         const mode = cmd === "/stop_charging" ? "StopCharging" : "KeepCharging";
-        await client.stopInstance(inst.region, inst.instance_id, mode);
+        result = await stopWithIntent(store, client, inst, mode, "manual", Date.now());
         await store.updateInstanceRuntime(inst.id, "Stopping", inst.last_public_ip, inst.last_public_ipv6, inst.last_rate_mbps, now);
       }
-      await store.addAuditLog("tg-bot", `tg_${cmd.slice(1)}`, inst.instance_id, `chat=${chatId}`);
+      const requestId = getRequestId(result);
+      await store.addAuditLog("tg-bot", `tg_${cmd.slice(1)}`, inst.instance_id, requestId ? `RequestId ${requestId}` : inst.region);
       const okMsg = `已向 ${inst.name} (${inst.instance_id}) 提交 ${cmd.slice(1)} 指令。`;
       await replyTg(matched.cfg, "✅ 远程指令已提交", okMsg);
       return { handled: true, reply: okMsg };

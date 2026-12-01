@@ -1,6 +1,24 @@
 import type { Db } from "./db.ts";
 
-export const SCHEMA_VERSION = "2";
+export const SCHEMA_VERSION = "3";
+
+const INSTANCE_POWER_TABLE = `CREATE TABLE IF NOT EXISTS instance_power (
+  instance_id TEXT PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE,
+  stop_source TEXT,
+  stop_token TEXT,
+  stop_requested_at INTEGER,
+  observed_at INTEGER,
+  last_running_at INTEGER,
+  first_stopped_at INTEGER,
+  attempt_id TEXT,
+  attempt_status TEXT,
+  requested_at INTEGER,
+  request_id TEXT,
+  deadline INTEGER,
+  attempt_stopped_at INTEGER,
+  attempt_last_running_at INTEGER,
+  confirmed_running_at INTEGER
+)`;
 
 const TABLE_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS settings (
@@ -157,32 +175,46 @@ const INDEX_STATEMENTS = [
  * when newly provisioned D1 databases may still be propagating in Cloudflare's control plane.
  */
 export async function ensureSchema(db: Db): Promise<void> {
+  let previousVersion: string | undefined;
   try {
     const existing = await db.first<{ value: string }>(
       "SELECT value FROM settings WHERE key = '_schema_version'",
     );
     if (existing?.value === SCHEMA_VERSION) return;
-  } catch {
-    // Fresh database without settings table yet; proceed to initialize schema.
+    previousVersion = existing?.value;
+  } catch (err) {
+    if (!(err instanceof Error) || !/no such table.*settings/i.test(err.message)) throw err;
   }
 
-  for (const sql of TABLE_STATEMENTS) {
-    await db.run(sql);
-  }
-  for (const sql of UPGRADE_ALTER_STATEMENTS) {
+  if (previousVersion !== "2") {
+    await db.batch(TABLE_STATEMENTS.map((sql) => ({ sql })));
+    const tables = ["accounts", "instances", "runs"];
+    const fields = await Promise.all(tables.map((table) => db.all<{ name: string }>(`PRAGMA table_info(${table})`)));
+    const missing = UPGRADE_ALTER_STATEMENTS.filter((sql) => {
+      const [, , table, , , column] = sql.split(" ");
+      return !fields[tables.indexOf(table)].some(({ name }) => name === column);
+    });
     try {
-      await db.run(sql);
+      await db.batch(missing.map((sql) => ({ sql })));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!/duplicate column/i.test(msg)) throw err;
+      if (!(err instanceof Error) || !/duplicate column/i.test(err.message)) throw err;
+      // Another isolate may have added a column after the PRAGMA snapshot.
+      for (const sql of missing) {
+        try {
+          await db.run(sql);
+        } catch (retryError) {
+          if (!(retryError instanceof Error) || !/duplicate column/i.test(retryError.message)) throw retryError;
+        }
+      }
     }
   }
-  for (const sql of INDEX_STATEMENTS) {
-    await db.run(sql);
-  }
-  await db.run(
-    `INSERT INTO settings (key, value, updated_at) VALUES ('_schema_version', ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-    [SCHEMA_VERSION, Date.now()],
-  );
+  await db.batch([
+    { sql: INSTANCE_POWER_TABLE },
+    ...INDEX_STATEMENTS.map((sql) => ({ sql })),
+    {
+      sql: `INSERT INTO settings (key, value, updated_at) VALUES ('_schema_version', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      params: [SCHEMA_VERSION, Date.now()],
+    },
+  ]);
 }

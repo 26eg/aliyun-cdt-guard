@@ -11,7 +11,7 @@ import { Store } from "../src/store.ts";
 
 const migrationsDir = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
 
-test("End-to-end SQLite monitor: multi-account, alert_only vs stop_charging, reconcile, and API", async () => {
+test("End-to-end SQLite monitor: multi-account, alert_only vs stop_charging, reconcile, and API", async (t) => {
   const db = new SqliteAdapter(":memory:");
   db.migrate(migrationsDir);
 
@@ -101,7 +101,7 @@ test("End-to-end SQLite monitor: multi-account, alert_only vs stop_charging, rec
       ADMIN_PATH: "/guard-secret",
       MODE: "stop",
       ALIYUN_SITE: "intl",
-      ALIYUN_KEY_ID: "LTAI5tTestKey1234",
+      ALIYUN_KEY_ID: "synthetic-access-key",
       ALIYUN_KEY_SECRET: "TestSecretValue5678",
       ECS_REGION: "ap-northeast-1",
       ECS_INSTANCE_ID: "i-tokyo01",
@@ -112,7 +112,7 @@ test("End-to-end SQLite monitor: multi-account, alert_only vs stop_charging, rec
     };
 
     const t1 = Date.UTC(2026, 10, 15, 4, 0, 0); // UTC+8 12:00
-    const res1 = await runCronTick(env, db, t1, t1, { subrequestLimit: null });
+    const res1 = await runCronTick(env, db, t1, t1, { subrequestLimit: null, clock: () => t1 });
     assert.equal(res1.skipped, false);
     assert.equal(res1.accountsChecked, 1);
     assert.equal(stopCalls.length, 0); // First sample only, needs second confirmation
@@ -144,18 +144,19 @@ test("End-to-end SQLite monitor: multi-account, alert_only vs stop_charging, rec
 
     // Tick 2 min later: should be skipped due to 5-min poll interval
     const tSkip = t1 + 2 * 60_000;
-    const resSkip = await runCronTick(env, db, tSkip, tSkip, { subrequestLimit: null });
+    const resSkip = await runCronTick(env, db, tSkip, tSkip, { subrequestLimit: null, clock: () => tSkip });
     assert.equal(resSkip.skipped, true);
 
     // Tick 5 min later: second sample >= 180GB -> triggers StopCharging ONLY for i-tokyo01, NOT i-hk02
     const t2 = t1 + 5 * 60_000;
-    const res2 = await runCronTick(env, db, t2, t2, { subrequestLimit: null });
+    const res2 = await runCronTick(env, db, t2, t2, { subrequestLimit: null, clock: () => t2 });
     assert.equal(res2.skipped, false);
     assert.deepEqual(stopCalls, [{ instanceId: "i-tokyo01", mode: "StopCharging" }]);
     assert.ok(telegramMessages.some((m) => m.includes("StopCharging")));
     assert.ok(telegramMessages.some((m) => m.includes("仅提醒")));
 
     // Login via REST API and inspect overview (verify secrets are masked)
+    t.mock.method(Date, "now", () => t2);
     const loginRes = await handleHttpRequest(
       new Request("http://127.0.0.1:8787/guard-secret/api/auth/login", {
         method: "POST",

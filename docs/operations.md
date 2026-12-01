@@ -87,10 +87,10 @@
 
 ---
 
-## 5. 数据库自动建表与 v1.0 → v1.1 自动升级
+## 5. 数据库初始化与升级
 
-- **Cloudflare Workers & VPS / Docker 统一全自动初始化**：Worker 首次收到 HTTP 请求或触发 Cron 时（以及 VPS / Docker 启动时）都会幂等检查并自动创建所需表结构与索引，若检测到 v1.0 旧表会自动安全补齐 v1.1 新增字段，**一键部署全程无需手动执行建表 SQL**。
-- 如需通过 CLI 手动应用 D1 迁移文件，仍可使用 `npm run db:remote`。
+- Worker 在首次收到 HTTP 请求或触发 Cron 时检查并升级 D1。VPS / Docker 在进程启动时应用 SQLite 迁移。新增的 `instance_power` 表记录保活状态和已知停机来源，旧账号、实例和日志可继续读取。
+- 本地 D1 可用 `npm run db:local` 逐次应用迁移。检查旧库升级时，使用独立的本地数据库或测试副本。
 
 ---
 
@@ -106,11 +106,20 @@
 | D1 存储占用（保留 30 天） | 500 MB 单库 | ~2–4 MB (< 1%) | ~10.5 MB (~2.1%) |
 
 - 可直接在 Web 控制面板「巡检与安全入口」随时调整 `1 ~ 60` 分钟巡检间隔与 `1 ~ 365` 天日志保留期，无需重新部署。
-- 内置 40 次 Subrequest 预算守卫与账号/地域双轮询游标，账号与地域增多时也不会触发 Cloudflare 50 Subrequest 超限异常。
+- Workers 每次巡检最多使用 40 次外部请求和 50 次 D1 调用，并为结束记录预留 D1 调用。先采集 CDT 和已纳管 ECS，再安排辅助采集与地域发现。达到预算时，巡检日志显示 `partial_budget`，后续轮次继续巡检。日志搜索扫描当前分类的保留记录，读取行数随保留期和日志量增长。
 
 ---
 
-## 7. 参考资料（开机器与系统优化）
+## 7. 账期、CDT 读数和保活排查
+
+- **面板时区**在「巡检与安全入口」设置，默认北京时间。账期、月初保护、定时开关机和日报调度使用 UTC+8。备份会保存面板时区。
+- **CDT 本月暂无数据**表示本月还没有可用读数。面板会显示最近一次有效读数及其日期。月初两小时内的读数作参考，跨月请求按新账期补查。同月计数回退时保留上次通过校验的值。查询、补查和任何读取失败都只计作当轮一次，连续 3 轮采集失败后推送，恢复后推送一次。可用错误码或 RequestId 搜索对应记录。
+- **抢占保活**适用于已启用保活的 Spot 实例，要求本轮拿到低于阈值的有效 CDT 样本，并观测到从运行到停机或查到关联的近期抢占预警。面板、Telegram、定时或止损发出的停机都会记录来源。阿里云控制台或其他工具发出的停机可能被判定为意外停机。首次纳管已经停机的实例会记录来源待核对。
+- **核对开机结果**可在通知事件及操作审计中搜索实例名或 RequestId。请求受理后，巡检观测到 `Running` 才确认成功。观测超过 10 分钟或两个巡检间隔中的较长值仍未确认时，收到「未确认」。有匹配的阿里云 `Instance:StateChange` 时，通知给出两次云状态变化间隔。只有巡检数据时，通知列出观测时间。ActionTrail 中的 `StopInstance` 调用可查看 `DryRun`、错误码和 RequestId。[ECS 系统事件](https://www.alibabacloud.com/help/en/ecs/user-guide/overview-of-ecs-system-events) · [ActionTrail 事件详情](https://www.alibabacloud.com/help/en/actiontrail/user-guide/management-event-structure)
+
+---
+
+## 8. 参考资料（开机器与系统优化）
 
 - 阿里云 CDT 抢占式实例创建与基础配置参考：[NodeSeek 相关教程](https://www.nodeseek.com/post-995502-1)
 - 服务器完成初始化后的系统优化脚本参考：[BeacherZ/vps99.sh](https://github.com/BeacherZ/vps99.sh)

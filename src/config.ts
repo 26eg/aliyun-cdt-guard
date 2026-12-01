@@ -159,6 +159,9 @@ export async function bootstrapFromEnv(env: RuntimeEnv, store: Store): Promise<v
     if (env.ECS_REGION?.trim() && env.ECS_INSTANCE_ID?.trim()) {
       const region = env.ECS_REGION.trim();
       const instanceId = env.ECS_INSTANCE_ID.trim();
+      const existingInstance = (await store.listInstances("env-default")).find(
+        (instance) => instance.region === region && instance.instance_id === instanceId,
+      );
       const policyRaw = env.STOP_POLICY?.trim() ?? "stop_keep_charging";
       const stopPolicy: StopPolicy = (["alert_only", "stop_keep_charging", "stop_charging"].includes(policyRaw)
         ? policyRaw
@@ -168,21 +171,21 @@ export async function bootstrapFromEnv(env: RuntimeEnv, store: Store): Promise<v
         account_id: "env-default",
         region,
         instance_id: instanceId,
-        name: instanceId,
+        name: existingInstance?.name ?? instanceId,
         raw_name: instanceId,
         pool: poolOfRegion(region),
         stop_policy: stopPolicy,
-        auto_resume_monthly: 0,
-        spot_keepalive: 0,
-        schedule_stop_hour: null,
-        schedule_start_hour: null,
+        auto_resume_monthly: existingInstance?.auto_resume_monthly ?? 0,
+        spot_keepalive: existingInstance?.spot_keepalive ?? 0,
+        schedule_stop_hour: existingInstance?.schedule_stop_hour ?? null,
+        schedule_start_hour: existingInstance?.schedule_start_hour ?? null,
         rate_warn_mbps: safeNum(env.RATE_WARN_MBPS, 18),
         last_status: null,
         last_public_ip: null,
         last_public_ipv6: null,
         last_rate_mbps: null,
         last_checked_at: null,
-        enabled: 1,
+        enabled: existingInstance?.enabled ?? 1,
         source: "env",
       });
     }

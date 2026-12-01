@@ -1,3 +1,6 @@
+import { CDT_STATUS_LABELS } from "./cdt.ts";
+import { BILLING_TIME_ZONE } from "./time.ts";
+
 export function renderDashboardHtml(basePath: string): string {
   const safeBase = basePath === "/" ? "" : basePath;
   return `<!DOCTYPE html>
@@ -80,6 +83,9 @@ export function renderDashboardHtml(basePath: string): string {
     svg.chart { width: 100%; height: 225px; display: block; touch-action: pan-y; }
     pre.policy-box { background: var(--card2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: 11px; overflow-x: auto; margin: 6px 0; color: var(--text); }
     .pager { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
+    .log-search { margin-bottom: 8px; }
+    .log-search input { flex: 1 1 180px; width: auto; }
+    .log-jump input { width: 5.5rem; }
     footer.site-footer { text-align: center; color: var(--muted); font-size: 12px; padding: 20px 16px 26px; border-top: 1px solid var(--border); margin-top: auto; }
     footer.site-footer p { margin: 4px 0; }
     footer.site-footer a { color: var(--accent2); text-decoration: none; margin: 0 6px; }
@@ -131,6 +137,7 @@ export function renderDashboardHtml(basePath: string): string {
         <div class="between" style="margin-bottom:8px;">
           <h3 style="margin:0;">
             <span>流量趋势 (<span id="chart-unit-label">GB · 1024</span>)</span>
+            <span id="chart-time-zone" class="muted"></span>
             <span id="chart-gran-badge" class="badge"></span>
           </h3>
           <div class="row">
@@ -231,6 +238,15 @@ export function renderDashboardHtml(basePath: string): string {
             <input id="set-interval" type="number" min="1" max="60" required />
             <label>每日汇总日报发送时间（UTC+8 小时，0 ~ 23）</label>
             <input id="set-report-hour" type="number" min="0" max="23" required />
+            <label for="set-time-zone">面板显示时区</label>
+            <select id="set-time-zone" aria-describedby="time-zone-note">
+              <option value="Asia/Shanghai">北京时间（UTC+8）</option>
+              <option value="local">浏览器时区</option>
+              <option value="UTC">UTC</option>
+              <option value="custom">指定 IANA 时区</option>
+            </select>
+            <input id="set-time-zone-custom" class="hidden" type="text" maxlength="100" placeholder="例 Europe/Berlin" aria-label="IANA 时区" disabled />
+            <div id="time-zone-note" class="muted">账期、日报与定时开关机使用 UTC+8。</div>
             <label>巡检与审计日志保留天数（1 ~ 365，默认 30 天）</label>
             <input id="set-retention-days" type="number" min="1" max="365" required />
             <label class="inline" style="margin-top:10px;">
@@ -277,19 +293,32 @@ export function renderDashboardHtml(basePath: string): string {
       <div class="card">
         <h3>
           <span>巡检、通知与操作审计日志</span>
-          <span class="muted">每页 10 条</span>
+          <span class="muted" id="log-time-zone"></span>
         </h3>
         <div class="subtabs">
           <button class="subtab active" data-logtab="runs">巡检日志</button>
           <button class="subtab" data-logtab="events">通知事件</button>
           <button class="subtab" data-logtab="audits">操作审计</button>
         </div>
+        <form id="log-search-form" class="row log-search" role="search">
+          <input id="log-query" type="search" maxlength="120" placeholder="搜索账号、实例、错误码或 RequestId" aria-label="日志关键词" />
+          <button type="submit" class="sm">搜索</button>
+          <button type="button" class="sm secondary" id="log-clear">清除</button>
+        </form>
         <div id="logs-content" class="muted">加载中...</div>
-        <div class="pager">
-          <button class="sm secondary" id="log-prev">上一页</button>
-          <span id="log-page-info" class="muted">第 1 / 1 页</span>
-          <button class="sm secondary" id="log-next">下一页</button>
-        </div>
+        <nav class="pager" aria-label="日志分页">
+          <div class="row">
+            <button type="button" class="sm secondary" id="log-first">首页</button>
+            <button type="button" class="sm secondary" id="log-prev">上一页</button>
+            <button type="button" class="sm secondary" id="log-next">下一页</button>
+            <button type="button" class="sm secondary" id="log-last">尾页</button>
+          </div>
+          <span id="log-page-info" class="muted" role="status"></span>
+          <form id="log-jump" class="row log-jump">
+            <input id="log-page-number" type="number" step="1" min="1" required aria-label="跳转页码" />
+            <button type="submit" class="sm secondary" id="log-go">跳转</button>
+          </form>
+        </nav>
       </div>
     </section>
   </div>
@@ -311,6 +340,8 @@ export function renderDashboardHtml(basePath: string): string {
   <script>
     window.__BASE_PATH__ = ${JSON.stringify(safeBase)};
     const BASE = window.__BASE_PATH__;
+    const DEFAULT_TIME_ZONE = ${JSON.stringify(BILLING_TIME_ZONE)};
+    const CDT_STATUS = ${JSON.stringify(CDT_STATUS_LABELS)};
     let state = {
       overview: null,
       unitBase: localStorage.getItem("cdt_unit_base") === "1000" ? 1000 : 1024,
@@ -322,6 +353,10 @@ export function renderDashboardHtml(basePath: string): string {
       logTab: "runs",
       logPage: 1,
       logTotalPages: 1,
+      logQuery: "",
+      logRequest: 0,
+      logResult: null,
+      timeZone: DEFAULT_TIME_ZONE,
     };
 
     const STATUS_ZH = { Running: "运行中", Stopped: "已停止", Starting: "启动中", Stopping: "停止中", Missing: "未找到" };
@@ -329,6 +364,31 @@ export function renderDashboardHtml(basePath: string): string {
     const CH_TYPE_ZH = { telegram: "Telegram", dingtalk_webhook: "钉钉 Webhook", dingtalk_app: "钉钉应用", feishu: "飞书", bark: "Bark", webhook: "自定义 Webhook" };
 
     const $ = (id) => document.getElementById(id);
+    let timeFormatters = null;
+    function setTimeZone(zone) {
+      if (state.timeZone === zone && timeFormatters) return;
+      const options = zone === "local" ? {} : { timeZone: zone };
+      timeFormatters = {
+        date: new Intl.DateTimeFormat("sv-SE", { ...options, dateStyle: "short" }),
+        minute: new Intl.DateTimeFormat("sv-SE", { ...options, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }),
+        second: new Intl.DateTimeFormat("sv-SE", { ...options, hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZoneName: "shortOffset" }),
+      };
+      state.timeZone = zone;
+      const resolved = timeFormatters.date.resolvedOptions().timeZone;
+      const label = zone === DEFAULT_TIME_ZONE ? "北京时间（UTC+8）" : zone === "local" ? "浏览器时区（" + resolved + "）" : zone;
+      $("log-time-zone").textContent = label;
+      $("chart-time-zone").textContent = label;
+    }
+    function fmtDate(ts) { return timeFormatters.date.format(ts); }
+    function fmtTimestamp(ts) { return fmtDate(ts) + " " + timeFormatters.second.format(ts); }
+    function updateTimeZoneInput() {
+      const custom = $("set-time-zone").value === "custom";
+      const input = $("set-time-zone-custom");
+      input.classList.toggle("hidden", !custom);
+      input.disabled = !custom;
+      input.required = custom;
+    }
+    setTimeZone(DEFAULT_TIME_ZONE);
     let toastTimer = null;
     function toast(msg) {
       const el = $("toast");
@@ -390,6 +450,19 @@ export function renderDashboardHtml(basePath: string): string {
       return item ? item.nameZh : regionId;
     }
 
+    function trafficStatus(acc, pool) {
+      const status = acc.cdt?.[pool];
+      const last = acc.last_valid_traffic?.[pool];
+      if (status?.code === "ok" && last) return "更新 " + fmtTimestamp(last.time);
+      const parts = [];
+      if (status) {
+        parts.push(CDT_STATUS[status.code] || status.code);
+        if (status.referenceBytes !== null) parts.push("参考 " + fmtGb(status.referenceBytes));
+      }
+      if (last) parts.push("上次有效 " + fmtGb(last.bytes) + " · " + fmtTimestamp(last.time));
+      return parts.join(" · ");
+    }
+
     function renderOverview() {
       const ov = state.overview;
       if (!ov) return;
@@ -398,6 +471,12 @@ export function renderDashboardHtml(basePath: string): string {
       $("poll-badge").textContent = "巡检: " + ov.settings.poll_interval_minutes + "m";
       $("set-interval").value = ov.settings.poll_interval_minutes;
       $("set-report-hour").value = ov.settings.daily_report_hour_utc8;
+      const zone = ov.settings.display_time_zone || DEFAULT_TIME_ZONE;
+      setTimeZone(zone);
+      const preset = [DEFAULT_TIME_ZONE, "local", "UTC"].includes(zone);
+      $("set-time-zone").value = preset ? zone : "custom";
+      $("set-time-zone-custom").value = preset ? "" : zone;
+      updateTimeZoneInput();
       $("set-retention-days").value = ov.settings.log_retention_days || 30;
       $("set-tg-cmd").checked = Boolean(ov.settings.tg_commands_enabled);
       $("set-admin-path").value = (ov.settings.admin_path || "").replace(/^\\/+/, "");
@@ -422,7 +501,7 @@ export function renderDashboardHtml(basePath: string): string {
       for (const acc of ov.accounts) {
         const finParts = [];
         if (acc.last_balance_text) finParts.push("余额: " + acc.last_balance_text);
-        if (acc.last_bill_text) finParts.push("本月税前: " + acc.last_bill_text);
+        if (acc.enable_billing) finParts.push("本月税前: " + (acc.last_bill_text || "暂无"));
         const finLine = finParts.length ? \`<div class="muted" style="margin-top:4px;">\${esc(finParts.join(" · "))}</div>\` : "";
 
         if (acc.enable_overseas) {
@@ -433,10 +512,10 @@ export function renderDashboardHtml(basePath: string): string {
           cards.push(\`
             <div class="card">
               <h3><span>\${esc(acc.name)} · 海外池</span><span class="badge">\${acc.site === "cn" ? "中国站" : "国际站"} · \${esc(acc.mode)}</span></h3>
-              <div class="between"><strong>\${fmtGb(osBytes)} / \${fmtQuotaGb(acc.overseas_quota_gb)}</strong><span>\${osPct.toFixed(1)}%</span></div>
+              <div class="between"><strong>\${acc.overseas ? fmtGb(osBytes) : "本月暂无数据"} / \${fmtQuotaGb(acc.overseas_quota_gb)}</strong><span>\${acc.overseas ? osPct.toFixed(1) + "%" : "—"}</span></div>
               <div class="progress-wrap"><div class="progress-bar \${osCls}" style="width:\${osPct}%"></div></div>
               <div class="muted">预警 \${fmtQuotaGb(acc.overseas_warn_gb)} · 停机 \${fmtQuotaGb(acc.overseas_stop_gb)}\${esc(fc)}</div>
-              <div class="muted">更新: \${acc.overseas?.time ? new Date(acc.overseas.time).toLocaleString() : "暂无"}</div>
+              <div class="muted">\${esc(trafficStatus(acc, "overseas"))}</div>
               \${finLine}
             </div>
           \`);
@@ -449,10 +528,10 @@ export function renderDashboardHtml(basePath: string): string {
           cards.push(\`
             <div class="card">
               <h3><span>\${esc(acc.name)} · 内地池</span><span class="badge">\${acc.site === "cn" ? "中国站" : "国际站"} · \${esc(acc.mode)}</span></h3>
-              <div class="between"><strong>\${fmtGb(mlBytes)} / \${fmtQuotaGb(acc.mainland_quota_gb)}</strong><span>\${mlPct.toFixed(1)}%</span></div>
+              <div class="between"><strong>\${acc.mainland ? fmtGb(mlBytes) : "本月暂无数据"} / \${fmtQuotaGb(acc.mainland_quota_gb)}</strong><span>\${acc.mainland ? mlPct.toFixed(1) + "%" : "—"}</span></div>
               <div class="progress-wrap"><div class="progress-bar \${mlCls}" style="width:\${mlPct}%"></div></div>
               <div class="muted">预警 \${fmtQuotaGb(acc.mainland_warn_gb)} · 停机 \${fmtQuotaGb(acc.mainland_stop_gb)}\${esc(fc)}</div>
-              <div class="muted">更新: \${acc.mainland?.time ? new Date(acc.mainland.time).toLocaleString() : "暂无"}</div>
+              <div class="muted">\${esc(trafficStatus(acc, "mainland"))}</div>
               \${acc.enable_overseas ? "" : finLine}
             </div>
           \`);
@@ -577,19 +656,12 @@ export function renderDashboardHtml(basePath: string): string {
     }
 
     function fmtTickTime(ts, crossDay, range) {
-      const d = new Date(ts);
-      const pad = (n) => String(n).padStart(2, "0");
-      const md = pad(d.getMonth() + 1) + "-" + pad(d.getDate());
-      const hm = pad(d.getHours()) + ":" + pad(d.getMinutes());
-      if (range === "month") return md + " " + hm;
-      if (crossDay || range === "7d") return md + " " + hm;
-      return hm;
+      const minute = timeFormatters.minute.format(ts);
+      return crossDay || range === "month" || range === "7d" ? fmtDate(ts).slice(5) + " " + minute : minute;
     }
 
     function fmtFullTime(ts) {
-      const d = new Date(ts);
-      const pad = (n) => String(n).padStart(2, "0");
-      return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+      return fmtDate(ts) + " " + timeFormatters.minute.format(ts);
     }
 
     function granLabel(ms) {
@@ -696,7 +768,7 @@ export function renderDashboardHtml(basePath: string): string {
         grid += '<text x="' + (padL - 8) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end" fill="var(--muted)" font-size="11">' + fmtAxisVal(val) + '</text>';
       }
 
-      const crossDay = maxT - minT > 20 * 3600_000 || new Date(minT).getDate() !== new Date(maxT).getDate();
+      const crossDay = maxT - minT > 20 * 3600_000 || fmtDate(minT) !== fmtDate(maxT);
       const xTickCount = Math.min(uniqueTimes.length, w < 660 ? 4 : 6);
       let xAxisLabels = "";
       for (let i = 0; i < xTickCount; i++) {
@@ -853,36 +925,65 @@ export function renderDashboardHtml(basePath: string): string {
       renderChart(state.overview?.history || []);
     }
 
-    async function loadLogs() {
-      const res = await api("/logs?tab=" + state.logTab + "&page=" + state.logPage + "&pageSize=10");
+    async function loadLogs(page = state.logPage) {
+      const request = ++state.logRequest;
+      const params = new URLSearchParams({ tab: state.logTab, page, q: state.logQuery });
+      const box = $("logs-content");
+      box.setAttribute("aria-busy", "true");
+      try {
+        const res = await api("/logs?" + params);
+        if (request !== state.logRequest) return;
+        state.logResult = res;
+        renderLogs();
+      } catch (err) {
+        if (request === state.logRequest) {
+          state.logResult = null;
+          box.textContent = "日志加载失败：" + err.message;
+          $("log-page-info").textContent = "";
+          for (const id of ["log-first", "log-prev", "log-next", "log-last", "log-go", "log-page-number"]) $(id).disabled = true;
+        }
+      } finally {
+        if (request === state.logRequest) box.setAttribute("aria-busy", "false");
+      }
+    }
+
+    function renderLogs() {
+      const res = state.logResult;
+      if (!res || res.tab !== state.logTab) return;
       state.logPage = res.page || 1;
       state.logTotalPages = res.totalPages || 1;
       $("log-page-info").textContent = "第 " + state.logPage + " / " + state.logTotalPages + " 页（共 " + (res.total || 0) + " 条）";
-      $("log-prev").disabled = state.logPage <= 1;
-      $("log-next").disabled = state.logPage >= state.logTotalPages;
+      $("log-first").disabled = $("log-prev").disabled = state.logPage <= 1;
+      $("log-last").disabled = $("log-next").disabled = state.logPage >= state.logTotalPages;
+      $("log-page-number").max = state.logTotalPages;
+      $("log-page-number").value = state.logPage;
+      $("log-page-number").disabled = $("log-go").disabled = state.logTotalPages <= 1;
 
       const box = $("logs-content");
       const items = res.items || [];
       if (items.length === 0) {
-        box.innerHTML = '<div class="muted" style="padding:12px 0;">当前分类暂无记录</div>';
+        box.textContent = state.logQuery ? "没有匹配的日志" : "当前分类暂无记录";
         return;
       }
       if (state.logTab === "runs") {
-        box.innerHTML = items.map((r) => \`<div style="padding:9px 0;border-bottom:1px solid var(--border);">
-          <div class="between">
-            <span><span class="badge \${r.outcome === "complete" ? "ok" : "warn"}">\${esc(r.outcome || "running")}</span> <strong>\${esc(r.mode || "cron")}</strong> · \${new Date(r.started).toLocaleString()}</span>
-            <span class="muted">\${r.duration_ms !== null ? r.duration_ms + " ms" : "-"}</span>
-          </div>
-          <div class="muted" style="margin-top:4px;">\${esc(r.summary || r.slot)}</div>
-        </div>\`).join("");
+        box.innerHTML = items.map((r) => {
+          const outcome = r.outcome || (r.finished === null && Date.now() - r.started >= 900000 ? "未记录结束" : "running");
+          return \`<div style="padding:9px 0;border-bottom:1px solid var(--border);">
+            <div class="between">
+              <span><span class="badge \${r.outcome === "complete" ? "ok" : "warn"}">\${esc(outcome)}</span> <strong>\${esc(r.mode || "cron")}</strong> · \${esc(fmtTimestamp(r.started))}</span>
+              <span class="muted">\${r.duration_ms !== null ? r.duration_ms + " ms" : "-"}</span>
+            </div>
+            <div class="muted" style="margin-top:4px;">\${esc(r.summary || r.slot)}</div>
+          </div>\`;
+        }).join("");
       } else if (state.logTab === "events") {
         box.innerHTML = items.map((e) => \`<div style="padding:9px 0;border-bottom:1px solid var(--border);">
-          <div class="between"><strong>\${esc(e.title)}</strong><span class="muted">\${new Date(e.created_at).toLocaleString()}</span></div>
+          <div class="between"><strong>\${esc(e.title)}</strong><span class="muted">\${esc(fmtTimestamp(e.created_at))}</span></div>
           <div class="muted" style="white-space:pre-wrap;margin-top:4px;">\${esc(e.message)}</div>
         </div>\`).join("");
       } else {
         box.innerHTML = items.map((a) => \`<div style="padding:9px 0;border-bottom:1px solid var(--border);">
-          <div class="between"><span><code>\${esc(a.action)}</code> · <strong>\${esc(a.target)}</strong></span><span class="muted">\${new Date(a.created_at).toLocaleString()}</span></div>
+          <div class="between"><span><code>\${esc(a.action)}</code> · <strong>\${esc(a.target)}</strong></span><span class="muted">\${esc(fmtTimestamp(a.created_at))}</span></div>
           <div class="muted" style="margin-top:4px;">\${esc(a.actor)} · \${esc(a.detail)}</div>
         </div>\`).join("");
       }
@@ -893,6 +994,7 @@ export function renderDashboardHtml(basePath: string): string {
       state.overview = ov;
       if (ov.history_bucket_ms) state.historyBucketMs = ov.history_bucket_ms;
       renderOverview();
+      renderLogs();
     }
 
     function openDangerConfirm(opts) {
@@ -1407,12 +1509,26 @@ export function renderDashboardHtml(basePath: string): string {
         document.querySelectorAll(".subtab").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         state.logTab = btn.dataset.logtab;
-        state.logPage = 1;
-        loadLogs().catch((e) => toast(e.message));
+        loadLogs(1);
       };
     });
-    $("log-prev").onclick = () => { if (state.logPage > 1) { state.logPage--; loadLogs(); } };
-    $("log-next").onclick = () => { if (state.logPage < state.logTotalPages) { state.logPage++; loadLogs(); } };
+    $("log-first").onclick = () => loadLogs(1);
+    $("log-prev").onclick = () => loadLogs(Math.max(1, state.logPage - 1));
+    $("log-next").onclick = () => loadLogs(Math.min(state.logTotalPages, state.logPage + 1));
+    $("log-last").onclick = () => loadLogs(state.logTotalPages);
+    $("log-jump").onsubmit = (e) => {
+      e.preventDefault();
+      loadLogs($("log-page-number").valueAsNumber);
+    };
+    $("log-search-form").onsubmit = (e) => {
+      e.preventDefault();
+      state.logQuery = $("log-query").value.trim();
+      loadLogs(1);
+    };
+    $("log-clear").onclick = () => {
+      $("log-query").value = state.logQuery = "";
+      loadLogs(1);
+    };
     $("inst-acc-filter").onchange = () => { state.instAccFilter = $("inst-acc-filter").value; renderOverview(); };
     $("btn-unit-toggle").onclick = () => {
       state.unitBase = state.unitBase === 1024 ? 1000 : 1024;
@@ -1458,7 +1574,9 @@ export function renderDashboardHtml(basePath: string): string {
       btn.innerHTML = '<span class="spinner"></span>巡检中...';
       try {
         const res = await api("/run-now", { method: "POST" });
-        toast("巡检完成：检查 " + res.accountsChecked + " 账号 / " + res.instancesChecked + " 实例，发送 " + res.notificationsSent + " 条通知");
+        toast(res.reason === "lock_busy" ? "已有巡检正在执行" :
+          (res.budgetExhausted ? "巡检部分完成" : "巡检完成") + "，检查 " + res.accountsChecked + " 账号 / " +
+          res.instancesChecked + " 实例，发送 " + res.notificationsSent + " 条通知");
         await loadAll();
       } catch (e) { toast("巡检失败: " + e.message); }
       finally {
@@ -1469,6 +1587,7 @@ export function renderDashboardHtml(basePath: string): string {
     $("btn-gen-uuid").onclick = () => {
       $("set-admin-path").value = crypto.randomUUID();
     };
+    $("set-time-zone").onchange = updateTimeZoneInput;
     $("settings-form").onsubmit = async (e) => {
       e.preventDefault();
       try {
@@ -1476,6 +1595,7 @@ export function renderDashboardHtml(basePath: string): string {
           poll_interval_minutes: Number($("set-interval").value),
           daily_report_hour_utc8: Number($("set-report-hour").value),
           log_retention_days: Number($("set-retention-days").value),
+          display_time_zone: $("set-time-zone").value === "custom" ? $("set-time-zone-custom").value.trim() : $("set-time-zone").value,
           tg_commands_enabled: $("set-tg-cmd").checked,
         };
         if (!$("set-admin-path").disabled) {

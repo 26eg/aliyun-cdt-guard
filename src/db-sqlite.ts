@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { Db, RunResult, SqlParam } from "./db.ts";
+import type { Db, DbStatement, RunResult, SqlParam } from "./db.ts";
 
 /**
  * Node.js 22 built-in node:sqlite adapter for zero-native-dependency VPS execution.
@@ -29,13 +29,30 @@ export class SqliteAdapter implements Db {
     return row ?? null;
   }
 
-  async run(sql: string, params: SqlParam[] = []): Promise<RunResult> {
+  private runStatement(sql: string, params: SqlParam[] = []): RunResult {
     const stmt = this.sqlite.prepare(sql);
     const res = stmt.run(...params);
     return {
       changes: Number(res.changes ?? 0),
       lastInsertRowid: res.lastInsertRowid !== undefined ? Number(res.lastInsertRowid) : undefined,
     };
+  }
+
+  async run(sql: string, params: SqlParam[] = []): Promise<RunResult> {
+    return this.runStatement(sql, params);
+  }
+
+  async batch(statements: DbStatement[]): Promise<RunResult[]> {
+    if (statements.length === 0) return [];
+    this.sqlite.exec("BEGIN");
+    try {
+      const results = statements.map(({ sql, params }) => this.runStatement(sql, params));
+      this.sqlite.exec("COMMIT");
+      return results;
+    } catch (err) {
+      this.sqlite.exec("ROLLBACK");
+      throw err;
+    }
   }
 
   async exec(sql: string): Promise<void> {

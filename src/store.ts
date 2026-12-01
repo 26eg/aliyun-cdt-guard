@@ -1,4 +1,4 @@
-import type { Db } from "./db.ts";
+import type { Db, DbStatement } from "./db.ts";
 import {
   downsampleTrafficHistory,
   resolveHistoryWindow,
@@ -100,6 +100,31 @@ export interface RunRow {
   mode: string | null;
 }
 
+interface AuditRow {
+  id: number;
+  created_at: number;
+  actor: string;
+  action: string;
+  target: string;
+  detail: string;
+}
+
+interface EventRow {
+  id: string;
+  dedup_key: string;
+  title: string;
+  message: string;
+  level: string;
+  created_at: number;
+}
+
+export interface PollEvent {
+  key: string;
+  title: string;
+  message: string;
+  level?: "info" | "warn" | "critical";
+}
+
 export interface PaginatedResult<T> {
   items: T[];
   total: number;
@@ -116,6 +141,49 @@ const CHANNEL_LABEL_MAP: Record<ChannelType, string> = {
   bark: "Bark",
   webhook: "Webhook",
 };
+
+export function stateStatement(key: string, value: unknown): DbStatement {
+  if (value === null || value === undefined) {
+    return { sql: "DELETE FROM state WHERE key = ?", params: [key] };
+  }
+  return {
+    sql: "INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    params: [key, JSON.stringify(value)],
+  };
+}
+
+export function eventStatements(event: PollEvent, now: number, afterChange = false): DbStatement[] {
+  const id = crypto.randomUUID();
+  return [
+    {
+      sql: `INSERT OR IGNORE INTO events (id, dedup_key, title, message, level, created_at)
+            SELECT ?, ?, ?, ?, ?, ?${afterChange ? " WHERE changes() = 1" : ""}`,
+      params: [id, event.key, event.title, event.message, event.level ?? "info", now],
+    },
+    {
+      sql: `INSERT INTO channel_deliveries (event_id, channel_id, attempts, next_attempt)
+            SELECT ?, id, 0, 0 FROM channels WHERE enabled = 1
+              AND EXISTS (SELECT 1 FROM events WHERE id = ?)`,
+      params: [id, id],
+    },
+  ];
+}
+
+export function auditStatement(actor: string, action: string, target: string, detail: string, now: number, afterChange = false): DbStatement {
+  return {
+    sql: `INSERT INTO audit_logs (created_at, actor, action, target, detail)
+          SELECT ?, ?, ?, ?, ?${afterChange ? " WHERE changes() = 1" : ""}`,
+    params: [now, actor, action, target, detail.slice(0, 500)],
+  };
+}
+
+export function trafficHistoryStatement(accountId: string, pool: Pool, sample: { time: number; bytes: number; cycle: string }): DbStatement {
+  return {
+    sql: `INSERT INTO traffic_history (account_id, pool, bucket_hour, bytes, cycle) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(account_id, pool, bucket_hour) DO UPDATE SET bytes = excluded.bytes, cycle = excluded.cycle`,
+    params: [accountId, pool, Math.floor(sample.time / 600_000) * 600_000, sample.bytes, sample.cycle],
+  };
+}
 
 export class Store {
   constructor(readonly db: Db) {}
@@ -136,20 +204,32 @@ export class Store {
     );
   }
 
+  async setSettings(values: Array<[string, string]>): Promise<void> {
+    const now = Date.now();
+    await this.db.batch(values.map(([key, value]) => ({
+      sql: `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      params: [key, value, now],
+    })));
+  }
+
   async getState<T>(key: string): Promise<T | null> {
     const row = await this.db.first<{ value: string }>("SELECT value FROM state WHERE key = ?", [key]);
     return row ? (JSON.parse(row.value) as T) : null;
   }
 
-  async putState(key: string, value: unknown): Promise<void> {
-    if (value === null || value === undefined) {
-      await this.db.run("DELETE FROM state WHERE key = ?", [key]);
-      return;
-    }
-    await this.db.run(
-      "INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-      [key, JSON.stringify(value)],
+  async getStates(keys: string[]): Promise<Map<string, unknown>> {
+    if (keys.length === 0) return new Map();
+    const result = await this.db.all<{ key: string; value: string }>(
+      "SELECT key, value FROM state WHERE key IN (SELECT value FROM json_each(?))",
+      [JSON.stringify(keys)],
     );
+    return new Map(result.map(({ key, value }) => [key, JSON.parse(value) as unknown]));
+  }
+
+  async putState(key: string, value: unknown): Promise<void> {
+    const { sql, params } = stateStatement(key, value);
+    await this.db.run(sql, params);
   }
 
   async nextAccountName(): Promise<string> {
@@ -248,11 +328,15 @@ export class Store {
     );
   }
 
-  async updateAccountFinance(id: string, balanceText: string | null, billText: string | null): Promise<void> {
-    await this.db.run(
-      "UPDATE accounts SET last_balance_text = COALESCE(?, last_balance_text), last_bill_text = COALESCE(?, last_bill_text), updated_at = ? WHERE id = ?",
-      [balanceText, billText, Date.now(), id],
-    );
+  async updateAccountFinance(id: string, balanceText: string | null, billText: string | null, state: DbStatement): Promise<void> {
+    await this.db.batch([
+      {
+        sql: `UPDATE accounts SET last_balance_text = COALESCE(?, last_balance_text),
+              last_bill_text = COALESCE(?, last_bill_text), updated_at = ? WHERE id = ?`,
+        params: [balanceText, billText, Date.now(), id],
+      },
+      state,
+    ]);
   }
 
   async updateAccountCapabilities(
@@ -409,8 +493,8 @@ export class Store {
         last_rate_mbps = COALESCE(?, last_rate_mbps),
         last_checked_at = ?,
         raw_name = COALESCE(?, raw_name)
-       WHERE id = ?`,
-      [status, publicIp, publicIpv6, rateMbps, checkedAt, rawName ?? null, id],
+       WHERE id = ? AND (last_checked_at IS NULL OR last_checked_at <= ?)`,
+      [status, publicIp, publicIpv6, rateMbps, checkedAt, rawName ?? null, id, checkedAt],
     );
   }
 
@@ -479,12 +563,11 @@ export class Store {
     );
   }
 
-  async finishRun(slot: string, outcome: string, summary: string, startedAt?: number): Promise<void> {
-    const now = Date.now();
-    const duration = startedAt ? Math.max(0, now - startedAt) : null;
+  async finishRun(slot: string, outcome: string, summary: string, startedAt?: number, now = Date.now()): Promise<void> {
+    const duration = startedAt === undefined ? null : Math.max(0, now - startedAt);
     await this.db.run(
       "UPDATE runs SET finished = ?, outcome = ?, summary = ?, duration_ms = COALESCE(?, duration_ms) WHERE slot = ?",
-      [now, outcome, summary.slice(0, 500), duration, slot],
+      [now, outcome, summary.slice(0, 2000), duration, slot],
     );
   }
 
@@ -507,22 +590,8 @@ export class Store {
     await this.db.run("UPDATE actions SET status = ?, updated = ? WHERE key = ?", [status, Date.now(), key]);
   }
 
-  async enqueueEvent(dedupKey: string, title: string, message: string, level = "info"): Promise<void> {
-    const now = Date.now();
-    const id = crypto.randomUUID();
-    const inserted = await this.db.run(
-      "INSERT OR IGNORE INTO events (id, dedup_key, title, message, level, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      [id, dedupKey, title, message, level, now],
-    );
-    if (inserted.changes === 0) return;
-
-    const channels = await this.listChannels(true);
-    for (const ch of channels) {
-      await this.db.run(
-        "INSERT OR IGNORE INTO channel_deliveries (event_id, channel_id, attempts, next_attempt) VALUES (?, ?, 0, 0)",
-        [id, ch.id],
-      );
-    }
+  async enqueueEvent(dedupKey: string, title: string, message: string, level: PollEvent["level"] = "info"): Promise<void> {
+    await this.db.batch(eventStatements({ key: dedupKey, title, message, level }, Date.now()));
   }
 
   async pendingDeliveries(now: number, limit = 10): Promise<PendingDeliveryRow[]> {
@@ -539,6 +608,13 @@ export class Store {
     );
   }
 
+  async claimDelivery(eventId: string, channelId: string, now: number): Promise<boolean> {
+    const result = await this.db.run(
+      "UPDATE channel_deliveries SET next_attempt = ? WHERE event_id = ? AND channel_id = ? AND delivered_at IS NULL AND attempts < 6 AND next_attempt <= ?",
+      [now + 120_000, eventId, channelId, now],
+    );
+    return result.changes === 1;
+  }
   async markDelivered(eventId: string, channelId: string): Promise<void> {
     await this.db.run(
       "UPDATE channel_deliveries SET delivered_at = ?, last_error = NULL WHERE event_id = ? AND channel_id = ?",
@@ -561,13 +637,8 @@ export class Store {
     bytes: number,
     cycle: string,
   ): Promise<void> {
-    const bucketHour = Math.floor(nowMs / 600_000) * 600_000;
-    await this.db.run(
-      `INSERT INTO traffic_history (account_id, pool, bucket_hour, bytes, cycle)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(account_id, pool, bucket_hour) DO UPDATE SET bytes = excluded.bytes, cycle = excluded.cycle`,
-      [accountId, pool, bucketHour, bytes, cycle],
-    );
+    const { sql, params } = trafficHistoryStatement(accountId, pool, { time: nowMs, bytes, cycle });
+    await this.db.run(sql, params);
   }
 
   async listTrafficHistory(sinceMs: number): Promise<TrafficHistoryPoint[]> {
@@ -614,10 +685,8 @@ export class Store {
   }
 
   async addAuditLog(actor: string, action: string, target: string, detail: string): Promise<void> {
-    await this.db.run(
-      "INSERT INTO audit_logs (created_at, actor, action, target, detail) VALUES (?, ?, ?, ?, ?)",
-      [Date.now(), actor, action, target, detail.slice(0, 500)],
-    );
+    const { sql, params } = auditStatement(actor, action, target, detail, Date.now());
+    await this.db.run(sql, params);
   }
 
   async listAuditLogs(limit = 50): Promise<Array<{ id: number; created_at: number; actor: string; action: string; target: string; detail: string }>> {
@@ -628,50 +697,50 @@ export class Store {
     return this.db.all("SELECT id, dedup_key, title, message, level, created_at FROM events ORDER BY created_at DESC LIMIT ?", [limit]);
   }
 
-  async listRunsPaginated(page = 1, pageSize = 10): Promise<PaginatedResult<RunRow>> {
-    const safeSize = Math.max(1, Math.min(50, Math.floor(pageSize)));
-    const countRow = await this.db.first<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM runs");
-    const total = Number(countRow?.cnt ?? 0);
-    const totalPages = Math.max(1, Math.ceil(total / safeSize));
-    const safePage = Math.max(1, Math.min(totalPages, Math.floor(page)));
-    const offset = (safePage - 1) * safeSize;
-    const items = await this.db.all<RunRow>(
-      "SELECT slot, started, finished, outcome, summary, duration_ms, mode FROM runs ORDER BY started DESC LIMIT ? OFFSET ?",
-      [safeSize, offset],
+  async listRunsPaginated(page = 1, pageSize = 10, query = ""): Promise<PaginatedResult<RunRow>> {
+    return this.paginateLogs<RunRow>(
+      "runs", "slot, started, finished, outcome, summary, duration_ms, mode",
+      "started DESC, slot DESC",
+      "slot || ' ' || COALESCE(summary, '') || ' ' || COALESCE(outcome, 'running') || ' ' || COALESCE(mode, 'cron')",
+      page, pageSize, query,
     );
-    return { items, total, page: safePage, pageSize: safeSize, totalPages };
   }
 
-  async listEventsPaginated(
-    page = 1,
-    pageSize = 10,
-  ): Promise<PaginatedResult<{ id: string; dedup_key: string; title: string; message: string; level: string; created_at: number }>> {
-    const safeSize = Math.max(1, Math.min(50, Math.floor(pageSize)));
-    const countRow = await this.db.first<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM events");
-    const total = Number(countRow?.cnt ?? 0);
-    const totalPages = Math.max(1, Math.ceil(total / safeSize));
-    const safePage = Math.max(1, Math.min(totalPages, Math.floor(page)));
-    const offset = (safePage - 1) * safeSize;
-    const items = await this.db.all<{ id: string; dedup_key: string; title: string; message: string; level: string; created_at: number }>(
-      "SELECT id, dedup_key, title, message, level, created_at FROM events ORDER BY created_at DESC LIMIT ? OFFSET ?",
-      [safeSize, offset],
+  async listEventsPaginated(page = 1, pageSize = 10, query = ""): Promise<PaginatedResult<EventRow>> {
+    return this.paginateLogs<EventRow>(
+      "events", "id, dedup_key, title, message, level, created_at", "created_at DESC, id DESC",
+      "title || ' ' || message || ' ' || level || ' ' || id",
+      page, pageSize, query,
     );
-    return { items, total, page: safePage, pageSize: safeSize, totalPages };
   }
 
-  async listAuditLogsPaginated(
-    page = 1,
-    pageSize = 10,
-  ): Promise<PaginatedResult<{ id: number; created_at: number; actor: string; action: string; target: string; detail: string }>> {
+  async listAuditLogsPaginated(page = 1, pageSize = 10, query = ""): Promise<PaginatedResult<AuditRow>> {
+    return this.paginateLogs<AuditRow>(
+      "audit_logs", "id, created_at, actor, action, target, detail", "created_at DESC, id DESC",
+      "actor || ' ' || action || ' ' || target || ' ' || detail",
+      page, pageSize, query,
+    );
+  }
+
+  private async paginateLogs<T>(
+    table: "runs" | "events" | "audit_logs",
+    columns: string,
+    order: string,
+    searchable: string,
+    page: number,
+    pageSize: number,
+    query: string,
+  ): Promise<PaginatedResult<T>> {
     const safeSize = Math.max(1, Math.min(50, Math.floor(pageSize)));
-    const countRow = await this.db.first<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM audit_logs");
+    const where = query ? ` WHERE instr(lower(${searchable}), lower(?)) > 0` : "";
+    const params = query ? [query] : [];
+    const countRow = await this.db.first<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM ${table}${where}`, params);
     const total = Number(countRow?.cnt ?? 0);
     const totalPages = Math.max(1, Math.ceil(total / safeSize));
     const safePage = Math.max(1, Math.min(totalPages, Math.floor(page)));
     const offset = (safePage - 1) * safeSize;
-    const items = await this.db.all<{ id: number; created_at: number; actor: string; action: string; target: string; detail: string }>(
-      "SELECT id, created_at, actor, action, target, detail FROM audit_logs ORDER BY id DESC LIMIT ? OFFSET ?",
-      [safeSize, offset],
+    const items = total === 0 ? [] : await this.db.all<T>(
+      `SELECT ${columns} FROM ${table}${where} ORDER BY ${order} LIMIT ? OFFSET ?`, [...params, safeSize, offset],
     );
     return { items, total, page: safePage, pageSize: safeSize, totalPages };
   }
@@ -679,12 +748,14 @@ export class Store {
   async pruneOldData(nowMs: number, retentionDays = 30): Promise<void> {
     const days = Math.max(1, Math.min(365, Math.floor(retentionDays)));
     const cutoff = nowMs - days * 86400_000;
-    await this.db.run("DELETE FROM runs WHERE started < ?", [cutoff]);
-    await this.db.run("DELETE FROM traffic_history WHERE bucket_hour < ?", [cutoff]);
-    await this.db.run("DELETE FROM channel_deliveries WHERE event_id IN (SELECT id FROM events WHERE created_at < ?)", [cutoff]);
-    await this.db.run("DELETE FROM events WHERE created_at < ?", [cutoff]);
-    await this.db.run("DELETE FROM audit_logs WHERE created_at < ?", [cutoff]);
-    await this.db.run("DELETE FROM auth_attempts WHERE updated_at < ?", [nowMs - 86400_000]);
+    await this.db.batch([
+      { sql: "DELETE FROM runs WHERE started < ?", params: [cutoff] },
+      { sql: "DELETE FROM traffic_history WHERE bucket_hour < ?", params: [cutoff] },
+      { sql: "DELETE FROM channel_deliveries WHERE event_id IN (SELECT id FROM events WHERE created_at < ?)", params: [cutoff] },
+      { sql: "DELETE FROM events WHERE created_at < ?", params: [cutoff] },
+      { sql: "DELETE FROM audit_logs WHERE created_at < ?", params: [cutoff] },
+      { sql: "DELETE FROM auth_attempts WHERE updated_at < ?", params: [nowMs - 86400_000] },
+    ]);
   }
 
   async isAuthLocked(clientKey: string, nowMs: number): Promise<boolean> {
